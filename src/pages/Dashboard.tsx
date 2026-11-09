@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar, Legend, PieChart, Pie, Cell, LineChart, Line } from 'recharts';
-import { Menu, WifiOff, Tag, Wifi, User, Users, DollarSign, Activity, Settings, Bell, Search, LayoutDashboard, Plus, MoreHorizontal, ArrowUpRight, ArrowRight, ArrowDown, ArrowUp, Smartphone, Gift, Coffee, Sparkles, Star, Award, Edit3, ShieldCheck, X, CheckCircle2, LogOut, ChevronRight, ChevronLeft, QrCode, Download, MessageSquare, Globe, Mail, Megaphone, Clock, Calendar, Palette, MapPin, Trash2, Key, BellRing, Moon, Sun, AlertCircle, Ticket, Server, HeartPulse, XCircle, CreditCard, Upload, Eye, EyeOff, PowerOff, Image as ImageIcon, Router, RefreshCw, PlayCircle, Copy, FileText, Printer, Coins, Wallet } from 'lucide-react';
+import { Menu, WifiOff, Tag, Wifi, User, Users, DollarSign, Activity, Settings, Bell, Search, LayoutDashboard, Plus, MoreHorizontal, ArrowUpRight, ArrowRight, ArrowDown, ArrowUp, Smartphone, Gift, Coffee, Sparkles, Star, Award, Edit3, ShieldCheck, X, CheckCircle2, LogOut, ChevronRight, ChevronLeft, QrCode, Download, MessageSquare, Globe, Mail, Megaphone, Clock, Calendar, Palette, MapPin, Trash2, Key, BellRing, Moon, Sun, AlertCircle, Ticket, Server, HeartPulse, XCircle, CreditCard, Upload, Eye, EyeOff, PowerOff, Image as ImageIcon, Router, RefreshCw, PlayCircle, Copy, FileText, Printer, Coins, Wallet, Shield } from 'lucide-react';
+import { EccSecurityDashboard } from '../components/EccSecurityDashboard';
 import { Link, Navigate } from 'react-router-dom';
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors, DragEndEvent } from '@dnd-kit/core';
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, rectSortingStrategy } from '@dnd-kit/sortable';
@@ -1582,6 +1583,7 @@ export default function Dashboard() {
               { id: 'ads', icon: DollarSign, label: 'Publicités & Revenus' },
               { id: 'transactions', icon: CreditCard, label: 'Transactions' },
               { id: 'analytics', icon: Activity, label: 'Statistiques & IA' },
+              { id: 'ecc_security', icon: Shield, label: 'Sécurité ECC P-256' },
               { id: 'health', icon: HeartPulse, label: 'État du système' },
               { id: 'support', icon: MessageSquare, label: 'Support Technique' },
             ].map((item) => (
@@ -4436,6 +4438,29 @@ export default function Dashboard() {
 
                   {/* Settings / Notifications sidebar */}
                   <div className="space-y-8">
+                     {/* ECC Security Module Callout */}
+                     <div className="bg-gradient-to-br from-indigo-500/10 via-purple-500/10 to-indigo-500/5 border border-indigo-500/20 rounded-3xl p-6 shadow-sm">
+                       <div className="flex items-center gap-3 mb-3">
+                         <div className="w-10 h-10 rounded-xl bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center font-bold">
+                           <Shield size={20} />
+                         </div>
+                         <div>
+                           <h4 className="text-sm font-bold text-slate-900 dark:text-white">Module Cryptographique ECC</h4>
+                           <p className="text-[11px] text-slate-500">ECDSA P-256 · SHA-256 · FIPS 186-4</p>
+                         </div>
+                       </div>
+                       <p className="text-xs text-slate-600 dark:text-slate-400 mb-4 leading-relaxed">
+                         Générez vos clés asymétriques, signez numériquement des documents et vérifiez l'intégrité sans compromettre vos clés privées.
+                       </p>
+                       <button
+                         onClick={() => setActiveTab('ecc_security')}
+                         className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors shadow-md shadow-indigo-600/20"
+                       >
+                         <Key size={14} />
+                         <span>Ouvrir la Console ECC</span>
+                       </button>
+                     </div>
+
                      <div className="bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-3xl p-8 backdrop-blur-md shadow-sm">
                         <h3 className="font-semibold text-lg text-slate-900 dark:text-white mb-6 flex items-center gap-2">
                           <BellRing className="text-amber-500" size={20} />
@@ -5404,6 +5429,12 @@ export default function Dashboard() {
                   </div>
                 </div>
 
+              </div>
+            )}
+
+            {!isDataLoading && activeTab === 'ecc_security' && (
+              <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
+                <EccSecurityDashboard />
               </div>
             )}
 

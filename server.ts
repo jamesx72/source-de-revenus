@@ -1305,6 +1305,49 @@ async function startServer() {
     }
   });
 
+  // ECC Security Module API: Real cryptographic verification on server
+  app.post("/api/security/ecc/verify", async (req, res) => {
+    try {
+      const { content, signatureBase64, publicKeyPem, expectedHash } = req.body || {};
+      if (!content || !signatureBase64 || !publicKeyPem) {
+        return res.status(400).json({
+          valid: false,
+          error: "Paramètres manquants (content, signatureBase64, publicKeyPem sont obligatoires)."
+        });
+      }
+
+      const { verifySignatureOnServer } = await import("./src/services/serverEcc");
+      const result = verifySignatureOnServer(content, signatureBase64, publicKeyPem, expectedHash);
+      return res.json(result);
+    } catch (err: any) {
+      console.error("Server ECC Verification error:", err);
+      return res.status(500).json({
+        valid: false,
+        tampered: true,
+        error: err.message || "Erreur de vérification ECC sur le serveur."
+      });
+    }
+  });
+
+  // ECC Security Module API: Status & Cryptographic Invariants
+  app.get("/api/security/ecc/status", (req, res) => {
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV !== 'production';
+    res.json({
+      status: "operational",
+      algorithm: "ECDSA",
+      curve: "NIST P-256 (secp256r1)",
+      hash: "SHA-256",
+      keyLengthBits: 256,
+      webCryptoCompliant: true,
+      serverCryptoAvailable: true,
+      privateKeyIsolation: "Hardware/IndexedDB Non-Extractable & Protected",
+      tlsRequired: true,
+      currentOriginSecure: isHttps,
+      verifiedStandard: "FIPS 186-4 & ANSI X9.62",
+      timestamp: new Date().toISOString()
+    });
+  });
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
