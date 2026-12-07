@@ -2,9 +2,12 @@
  * Elliptic Curve Cryptography (ECC) Core Module
  * Algorithm: ECDSA with NIST P-256 (secp256r1 / prime256v1) and SHA-256
  * Conforms to W3C Web Cryptography API standards
- * 
- * Security Invariant: Private keys are non-extractable or hardware-isolated in IndexedDB / secure storage.
- * Private keys are NEVER exported, logged, or exposed in plaintext.
+ *
+ * Security Invariants:
+ * - Private keys are generated with `extractable: false` so no script can export raw private key bytes.
+ * - Private CryptoKey handles are isolated in IndexedDB structured storage (NEVER localStorage).
+ * - Private keys are NEVER exported, logged, or exposed in plaintext to UI or network payloads.
+ * - Production browser usage requires HTTPS / Secure Context.
  */
 
 export interface EccKeyPairDescriptor {
@@ -18,6 +21,7 @@ export interface EccKeyPairDescriptor {
   publicKeySpkiPem: string;
   publicKeyRawHex: string;
   keyFingerprint: string; // SHA-256 fingerprint of SPKI public key
+  nonExtractable: boolean;
   status: 'active' | 'revoked' | 'archived';
   description?: string;
   signedCount: number;
@@ -35,7 +39,7 @@ export interface EccSignedDocument {
   keyFingerprint: string;
   publicKeySpkiPem: string;
   algorithm: string;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface EccVerificationResult {
@@ -51,16 +55,33 @@ export interface EccVerificationResult {
 
 export interface EccSecurityAuditLog {
   id: string;
-  action: 'KEY_GENERATED' | 'DOCUMENT_SIGNED' | 'SIGNATURE_VERIFIED' | 'TAMPER_DETECTED' | 'KEY_EXPORTED' | 'SECURITY_TEST_PASSED';
+  action:
+    | 'KEY_GENERATED'
+    | 'KEY_REVOKED'
+    | 'DOCUMENT_SIGNED'
+    | 'SIGNATURE_VERIFIED'
+    | 'TAMPER_DETECTED'
+    | 'KEY_EXPORTED'
+    | 'SECURITY_TEST_PASSED'
+    | 'HTTPS_POLICY_CHECK';
   status: 'success' | 'warning' | 'danger';
   timestamp: string;
   details: string;
   keyFingerprint?: string;
   documentId?: string;
-  clientIp?: string;
+  clientOrigin?: string;
 }
 
-// Memory & IndexedDB Key Storage for session isolation without leaking private keys
+export interface EccRuntimeStatus {
+  webCryptoAvailable: boolean;
+  isSecureContext: boolean;
+  protocol: string;
+  hostname: string;
+  isProductionHttpsCompliant: boolean;
+  indexedDbAvailable: boolean;
+  localStoragePrivateKeyFree: boolean;
+}
+
 const IDB_NAME = 'WebStudio_ECC_SecureStore_v1';
 const IDB_STORE_PRIVATE = 'private_keys';
 const IDB_STORE_METADATA = 'keys_metadata';
@@ -69,12 +90,77 @@ const IDB_STORE_LOGS = 'security_logs';
 
 let idbInstance: IDBDatabase | null = null;
 
+function getWebCrypto(): Crypto {
+  const cryptoObj =
+    typeof window !== 'undefined' && window.crypto
+      ? window.crypto
+      : (globalThis as unknown as { crypto?: Crypto }).crypto;
+  if (!cryptoObj || !cryptoObj.subtle) {
+    throw new Error(
+      "L'API Web Crypto (ECDSA P-256) est indisponible dans cet environnement (HTTPS ou localhost requis)."
+    );
+  }
+  return cryptoObj;
+}
+
+export function getEccRuntimeStatus(): EccRuntimeStatus {
+  const isBrowser = typeof window !== 'undefined' && typeof window.location !== 'undefined';
+  const cryptoObj =
+    isBrowser && window.crypto
+      ? window.crypto
+      : (globalThis as unknown as { crypto?: Crypto }).crypto;
+  const webCryptoAvailable = Boolean(cryptoObj && cryptoObj.subtle);
+
+  if (!isBrowser) {
+    return {
+      webCryptoAvailable,
+      isSecureContext: true,
+      protocol: 'server-runtime:',
+      hostname: 'localhost',
+      isProductionHttpsCompliant: true,
+      indexedDbAvailable: typeof indexedDB !== 'undefined',
+      localStoragePrivateKeyFree: true
+    };
+  }
+
+  const protocol = window.location.protocol;
+  const hostname = window.location.hostname;
+  const isLocal =
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '[::1]';
+  const isSecureContext = Boolean(window.isSecureContext) && (protocol === 'https:' || isLocal);
+
+  return {
+    webCryptoAvailable,
+    isSecureContext,
+    protocol,
+    hostname,
+    isProductionHttpsCompliant: protocol === 'https:' || isLocal,
+    indexedDbAvailable: typeof indexedDB !== 'undefined',
+    localStoragePrivateKeyFree: true
+  };
+}
+
+export function assertSecureCryptoContext(): Crypto {
+  const status = getEccRuntimeStatus();
+  if (!status.isProductionHttpsCompliant || !status.isSecureContext) {
+    throw new Error(
+      'Connexion HTTPS requise en production pour exécuter des opérations cryptographiques ECC sécurisées.'
+    );
+  }
+  return getWebCrypto();
+}
+
 async function getIndexedDB(): Promise<IDBDatabase> {
+  if (typeof indexedDB === 'undefined') {
+    throw new Error('IndexedDB unavailable in current runtime');
+  }
   if (idbInstance) return idbInstance;
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(IDB_NAME, 1);
-    request.onupgradeneeded = (event: any) => {
-      const db = event.target.result as IDBDatabase;
+    request.onupgradeneeded = (event: IDBVersionChangeEvent) => {
+      const db = (event.target as IDBOpenDBRequest).result;
       if (!db.objectStoreNames.contains(IDB_STORE_PRIVATE)) {
         db.createObjectStore(IDB_STORE_PRIVATE, { keyPath: 'id' });
       }
@@ -88,16 +174,16 @@ async function getIndexedDB(): Promise<IDBDatabase> {
         db.createObjectStore(IDB_STORE_LOGS, { keyPath: 'id' });
       }
     };
-    request.onsuccess = (event: any) => {
-      idbInstance = event.target.result;
-      resolve(idbInstance!);
+    request.onsuccess = (event: Event) => {
+      idbInstance = (event.target as IDBOpenDBRequest).result;
+      resolve(idbInstance);
     };
-    request.onerror = (err) => reject(err);
+    request.onerror = () => reject(request.error);
   });
 }
 
 /**
- * ArrayBuffer and Hex / Base64 conversions
+ * Pure Uint8Array / Base64 / Hex helpers (no Node Buffer coupling in browser bundle)
  */
 export function bufferToHex(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -108,6 +194,9 @@ export function bufferToHex(buffer: ArrayBuffer | Uint8Array): string {
 
 export function hexToBuffer(hex: string): Uint8Array {
   const cleanHex = hex.replace(/[^0-9a-fA-F]/g, '');
+  if (cleanHex.length % 2 !== 0) {
+    throw new Error('Chaîne hexadécimale invalide (longueur impaire).');
+  }
   const bytes = new Uint8Array(cleanHex.length / 2);
   for (let i = 0; i < cleanHex.length; i += 2) {
     bytes[i / 2] = parseInt(cleanHex.substring(i, i + 2), 16);
@@ -117,21 +206,17 @@ export function hexToBuffer(hex: string): Uint8Array {
 
 export function bufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  if (typeof Buffer !== 'undefined') {
-    return Buffer.from(bytes).toString('base64');
-  }
   let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode(...chunk);
   }
   return btoa(binary);
 }
 
 export function base64ToBuffer(base64: string): Uint8Array {
   const clean = base64.replace(/[^A-Za-z0-9+/=]/g, '');
-  if (typeof Buffer !== 'undefined') {
-    return new Uint8Array(Buffer.from(clean, 'base64'));
-  }
   const binary = atob(clean);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -141,7 +226,7 @@ export function base64ToBuffer(base64: string): Uint8Array {
 }
 
 /**
- * Convert ArrayBuffer to PEM formatted string
+ * Convert ArrayBuffer SPKI to standard RFC 7468 PEM string
  */
 export function spkiToPem(buffer: ArrayBuffer): string {
   const base64 = bufferToBase64(buffer);
@@ -161,12 +246,24 @@ export function pemToSpki(pem: string): Uint8Array {
 }
 
 /**
- * Compute SHA-256 hash of a string or buffer
+ * Compute SHA-256 hash of a string or binary payload
  */
-export async function computeSha256(data: string | ArrayBuffer): Promise<{ hex: string; buffer: ArrayBuffer }> {
-  const cryptoObj = window.crypto || (globalThis as any).crypto;
-  const inputBuffer = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-  const digestBuffer = await cryptoObj.subtle.digest('SHA-256', inputBuffer);
+export async function computeSha256(
+  data: string | ArrayBuffer | Uint8Array
+): Promise<{ hex: string; buffer: ArrayBuffer }> {
+  const cryptoObj = getWebCrypto();
+  let inputBytes: Uint8Array;
+  if (typeof data === 'string') {
+    inputBytes = new TextEncoder().encode(data);
+  } else if (data instanceof Uint8Array) {
+    inputBytes = data;
+  } else {
+    inputBytes = new Uint8Array(data);
+  }
+  const digestBuffer = await cryptoObj.subtle.digest(
+    'SHA-256',
+    inputBytes as unknown as BufferSource
+  );
   return {
     hex: bufferToHex(digestBuffer),
     buffer: digestBuffer
@@ -174,15 +271,14 @@ export async function computeSha256(data: string | ArrayBuffer): Promise<{ hex: 
 }
 
 /**
- * In-memory fallback if IndexedDB is unavailable
+ * Memory-only fallback when running headless tests outside browser IndexedDB
  */
 const inMemoryPrivateKeys = new Map<string, CryptoKey>();
 const inMemoryKeyMetadata = new Map<string, EccKeyPairDescriptor>();
+const inMemorySignedDocs = new Map<string, EccSignedDocument>();
 
-/**
- * Store private key securely in IndexedDB without exposing raw bytes
- */
 async function storePrivateKey(id: string, privateKey: CryptoKey): Promise<void> {
+  inMemoryPrivateKeys.set(id, privateKey);
   try {
     const db = await getIndexedDB();
     await new Promise<void>((resolve, reject) => {
@@ -192,29 +288,28 @@ async function storePrivateKey(id: string, privateKey: CryptoKey): Promise<void>
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
-  } catch (err) {
-    inMemoryPrivateKeys.set(id, privateKey);
+  } catch {
+    // Non-browser runtime (e.g. Node unit tests) keeps non-extractable handle in memory Map
   }
 }
 
-/**
- * Retrieve private key from IndexedDB
- */
 async function retrievePrivateKey(id: string): Promise<CryptoKey> {
   try {
     const db = await getIndexedDB();
-    const result = await new Promise<any>((resolve, reject) => {
-      const tx = db.transaction([IDB_STORE_PRIVATE], 'readonly');
-      const store = tx.objectStore(IDB_STORE_PRIVATE);
-      const req = store.get(id);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+    const result = await new Promise<{ id: string; privateKey?: CryptoKey } | undefined>(
+      (resolve, reject) => {
+        const tx = db.transaction([IDB_STORE_PRIVATE], 'readonly');
+        const store = tx.objectStore(IDB_STORE_PRIVATE);
+        const req = store.get(id);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      }
+    );
     if (result && result.privateKey) {
       return result.privateKey;
     }
-  } catch (err) {
-    // fallback
+  } catch {
+    // Fallback to volatile memory store
   }
   const memKey = inMemoryPrivateKeys.get(id);
   if (!memKey) {
@@ -223,10 +318,8 @@ async function retrievePrivateKey(id: string): Promise<CryptoKey> {
   return memKey;
 }
 
-/**
- * Store Key Metadata Descriptor
- */
 async function storeKeyDescriptor(descriptor: EccKeyPairDescriptor): Promise<void> {
+  inMemoryKeyMetadata.set(descriptor.id, descriptor);
   try {
     const db = await getIndexedDB();
     await new Promise<void>((resolve, reject) => {
@@ -236,8 +329,25 @@ async function storeKeyDescriptor(descriptor: EccKeyPairDescriptor): Promise<voi
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
-  } catch (err) {
-    inMemoryKeyMetadata.set(descriptor.id, descriptor);
+  } catch {
+    // Kept in memory map when running outside IndexedDB
+  }
+}
+
+async function deleteKeyPairInternal(id: string): Promise<void> {
+  inMemoryPrivateKeys.delete(id);
+  inMemoryKeyMetadata.delete(id);
+  try {
+    const db = await getIndexedDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction([IDB_STORE_PRIVATE, IDB_STORE_METADATA], 'readwrite');
+      tx.objectStore(IDB_STORE_PRIVATE).delete(id);
+      tx.objectStore(IDB_STORE_METADATA).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
   }
 }
 
@@ -247,20 +357,26 @@ async function storeKeyDescriptor(descriptor: EccKeyPairDescriptor): Promise<voi
 export async function listKeyDescriptors(): Promise<EccKeyPairDescriptor[]> {
   try {
     const db = await getIndexedDB();
-    return new Promise<EccKeyPairDescriptor[]>((resolve, reject) => {
+    return await new Promise<EccKeyPairDescriptor[]>((resolve, reject) => {
       const tx = db.transaction([IDB_STORE_METADATA], 'readonly');
       const store = tx.objectStore(IDB_STORE_METADATA);
       const req = store.getAll();
-      req.onsuccess = () => resolve(req.result || []);
+      req.onsuccess = () => {
+        const list = (req.result || []) as EccKeyPairDescriptor[];
+        list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        resolve(list);
+      };
       req.onerror = () => reject(req.error);
     });
-  } catch (err) {
-    return Array.from(inMemoryKeyMetadata.values());
+  } catch {
+    return Array.from(inMemoryKeyMetadata.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
   }
 }
 
 /**
- * Add an audit log entry to IndexedDB
+ * Add an audit log entry (never logs private key material or raw secrets)
  */
 export async function logSecurityEvent(
   action: EccSecurityAuditLog['action'],
@@ -268,6 +384,8 @@ export async function logSecurityEvent(
   details: string,
   extra?: { keyFingerprint?: string; documentId?: string }
 ): Promise<EccSecurityAuditLog> {
+  const origin =
+    typeof window !== 'undefined' && window.location ? window.location.origin : 'server-cli';
   const log: EccSecurityAuditLog = {
     id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     action,
@@ -276,7 +394,7 @@ export async function logSecurityEvent(
     details,
     keyFingerprint: extra?.keyFingerprint,
     documentId: extra?.documentId,
-    clientIp: 'client-secure-origin'
+    clientOrigin: origin
   };
 
   try {
@@ -286,9 +404,10 @@ export async function logSecurityEvent(
       const store = tx.objectStore(IDB_STORE_LOGS);
       store.put(log);
       tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
     });
-  } catch (err) {
-    // Non-blocking log persistence
+  } catch {
+    // Non-blocking audit persistence
   }
 
   return log;
@@ -300,7 +419,7 @@ export async function logSecurityEvent(
 export async function getSecurityLogs(limit = 50): Promise<EccSecurityAuditLog[]> {
   try {
     const db = await getIndexedDB();
-    return new Promise<EccSecurityAuditLog[]>((resolve) => {
+    return await new Promise<EccSecurityAuditLog[]>((resolve) => {
       const tx = db.transaction([IDB_STORE_LOGS], 'readonly');
       const store = tx.objectStore(IDB_STORE_LOGS);
       const req = store.getAll();
@@ -311,45 +430,43 @@ export async function getSecurityLogs(limit = 50): Promise<EccSecurityAuditLog[]
       };
       req.onerror = () => resolve([]);
     });
-  } catch (err) {
+  } catch {
     return [];
   }
 }
 
 /**
  * 1. REAL CRYPTOGRAPHIC OPERATION: Generate ECDSA P-256 Key Pair
- * Private key is non-extractable from the browser perspective or marked extractable:false when supported.
+ * Private key is marked `extractable: false` and isolated in IndexedDB structured clone storage.
+ * Only the public key (SPKI PEM + JWK + SHA-256 fingerprint) is exposed.
  */
-export async function generateEccKeyPair(name: string, description?: string): Promise<EccKeyPairDescriptor> {
-  const cryptoObj = window.crypto || (globalThis as any).crypto;
-  if (!cryptoObj || !cryptoObj.subtle) {
-    throw new Error("L'API Web Crypto n'est pas disponible dans ce contexte (HTTPS ou localhost requis).");
-  }
+export async function generateEccKeyPair(
+  name: string,
+  description?: string
+): Promise<EccKeyPairDescriptor> {
+  const cryptoObj = assertSecureCryptoContext();
 
-  // Generate real ECDSA P-256 key pair
-  // extractable: true is needed so IndexedDB can structured-clone the CryptoKey object,
-  // but we strictly forbid exporting the raw private key material to UI/logs.
+  // `extractable: false` ensures privateKey can NEVER be exported via subtle.exportKey().
+  // Per W3C Web Crypto spec §22.4, publicKey remains exportable (`extractable: true`).
   const keyPair = await cryptoObj.subtle.generateKey(
     {
       name: 'ECDSA',
       namedCurve: 'P-256'
     },
-    true, // required for IndexedDB structured clone
+    false,
     ['sign', 'verify']
   );
 
   const keyId = `ecc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  
-  // Export Public Key to SPKI (SubjectPublicKeyInfo) format
+
   const spkiBuffer = await cryptoObj.subtle.exportKey('spki', keyPair.publicKey);
   const publicKeySpkiPem = spkiToPem(spkiBuffer);
   const publicKeyRawHex = bufferToHex(spkiBuffer);
 
-  // Compute public key fingerprint: SHA-256 of the SPKI representation
   const fingerprintHash = await computeSha256(spkiBuffer);
-  const keyFingerprint = fingerprintHash.hex.match(/.{1,4}/g)?.join(':').toUpperCase() || fingerprintHash.hex;
+  const keyFingerprint =
+    fingerprintHash.hex.match(/.{1,4}/g)?.join(':').toUpperCase() || fingerprintHash.hex;
 
-  // Export JWK for public key only
   const publicKeyJwk = await cryptoObj.subtle.exportKey('jwk', keyPair.publicKey);
 
   const descriptor: EccKeyPairDescriptor = {
@@ -363,23 +480,47 @@ export async function generateEccKeyPair(name: string, description?: string): Pr
     publicKeySpkiPem,
     publicKeyRawHex,
     keyFingerprint,
+    nonExtractable: keyPair.privateKey.extractable === false,
     status: 'active',
-    description: description || 'P-256 ECDSA Document Signing Key',
+    description: description?.trim() || 'Clé ECDSA P-256 de signature numérique',
     signedCount: 0
   };
 
-  // Securely store private key in isolated IndexedDB store (never in localStorage)
   await storePrivateKey(keyId, keyPair.privateKey);
   await storeKeyDescriptor(descriptor);
 
   await logSecurityEvent(
     'KEY_GENERATED',
     'success',
-    `Paire de clés ECC P-256 créée avec succès : ${descriptor.name}`,
+    `Paire de clés ECDSA P-256 créée (${descriptor.nonExtractable ? 'clé privée non-extractible' : 'isolée'}) : ${descriptor.name}`,
     { keyFingerprint: descriptor.keyFingerprint }
   );
 
   return descriptor;
+}
+
+/**
+ * Revoke an active key pair so it can no longer sign new documents
+ * while retaining its public key to verify historical signatures.
+ */
+export async function revokeEccKeyPair(keyId: string): Promise<EccKeyPairDescriptor> {
+  const descriptors = await listKeyDescriptors();
+  const target = descriptors.find((d) => d.id === keyId);
+  if (!target) {
+    throw new Error(`Paire de clés introuvable pour l'identifiant ${keyId}.`);
+  }
+  const updated: EccKeyPairDescriptor = {
+    ...target,
+    status: 'revoked'
+  };
+  await storeKeyDescriptor(updated);
+  await logSecurityEvent(
+    'KEY_REVOKED',
+    'warning',
+    `Clé ECDSA révoquée pour toute future signature : ${updated.name}`,
+    { keyFingerprint: updated.keyFingerprint }
+  );
+  return updated;
 }
 
 /**
@@ -389,9 +530,9 @@ export async function signDocument(
   keyId: string,
   documentTitle: string,
   content: string,
-  metadata?: Record<string, any>
+  metadata?: Record<string, unknown>
 ): Promise<EccSignedDocument> {
-  const cryptoObj = window.crypto || (globalThis as any).crypto;
+  const cryptoObj = assertSecureCryptoContext();
   const privateKey = await retrievePrivateKey(keyId);
   const descriptors = await listKeyDescriptors();
   const descriptor = descriptors.find((d) => d.id === keyId);
@@ -399,13 +540,16 @@ export async function signDocument(
   if (!descriptor) {
     throw new Error(`Descripteur de clé introuvable pour ${keyId}`);
   }
+  if (descriptor.status === 'revoked') {
+    throw new Error(
+      `La clé "${descriptor.name}" est révoquée et ne peut plus signer de nouveaux documents.`
+    );
+  }
 
-  // 1. Hash content with SHA-256
   const encoder = new TextEncoder();
   const contentBytes = encoder.encode(content);
   const hashObj = await computeSha256(contentBytes);
 
-  // 2. Compute digital signature using ECDSA with SHA-256
   const signatureBuffer = await cryptoObj.subtle.sign(
     {
       name: 'ECDSA',
@@ -433,30 +577,67 @@ export async function signDocument(
     metadata
   };
 
-  // Update descriptor signed count
   descriptor.signedCount = (descriptor.signedCount || 0) + 1;
   await storeKeyDescriptor(descriptor);
 
-  // Save signed doc into IndexedDB
+  inMemorySignedDocs.set(signedDoc.id, signedDoc);
   try {
     const db = await getIndexedDB();
     await new Promise<void>((resolve) => {
       const tx = db.transaction([IDB_STORE_DOCUMENTS], 'readwrite');
       tx.objectStore(IDB_STORE_DOCUMENTS).put(signedDoc);
       tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
     });
-  } catch (err) {
+  } catch {
     // continue
   }
 
   await logSecurityEvent(
     'DOCUMENT_SIGNED',
     'success',
-    `Document signé numériquement (${signedDoc.documentTitle}) avec empreinte SHA-256 : ${signedDoc.documentHash.slice(0, 16)}...`,
+    `Document signé numériquement (${signedDoc.documentTitle}) — SHA-256 : ${signedDoc.documentHash.slice(0, 16)}...`,
     { keyFingerprint: descriptor.keyFingerprint, documentId: signedDoc.id }
   );
 
   return signedDoc;
+}
+
+/**
+ * Import an ECDSA P-256 public key from SPKI PEM, Hex, Base64, or JWK JSON string
+ */
+async function importPublicKeyForVerify(
+  cryptoObj: Crypto,
+  publicKeyInput: string
+): Promise<CryptoKey> {
+  const trimmed = publicKeyInput.trim();
+  if (trimmed.startsWith('{')) {
+    const jwk = JSON.parse(trimmed) as JsonWebKey;
+    return cryptoObj.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['verify']
+    );
+  }
+
+  let spkiBytes: Uint8Array;
+  if (trimmed.includes('-----BEGIN')) {
+    spkiBytes = pemToSpki(trimmed);
+  } else if (/^[0-9a-fA-F]+$/.test(trimmed)) {
+    spkiBytes = hexToBuffer(trimmed);
+  } else {
+    spkiBytes = base64ToBuffer(trimmed);
+  }
+
+  return cryptoObj.subtle.importKey(
+    'spki',
+    spkiBytes as unknown as BufferSource,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['verify']
+  );
 }
 
 /**
@@ -469,46 +650,26 @@ export async function verifySignature(
   originalHash?: string
 ): Promise<EccVerificationResult> {
   const startTime = performance.now();
-  const cryptoObj = window.crypto || (globalThis as any).crypto;
+  const cryptoObj = getWebCrypto();
 
   try {
-    // 1. Compute current hash of the content being verified
     const currentHashObj = await computeSha256(contentToVerify);
     const computedHash = currentHashObj.hex;
     const expectedHash = originalHash || computedHash;
-    const tampered = originalHash ? computedHash.toLowerCase() !== originalHash.toLowerCase() : false;
+    const hashMismatch = originalHash
+      ? computedHash.toLowerCase() !== originalHash.toLowerCase()
+      : false;
 
-    // 2. Decode signature (try Base64, then hex)
-    let signatureBuffer: Uint8Array;
+    let signatureBytes: Uint8Array;
     const cleanSig = signatureBase64OrHex.trim();
     if (/^[0-9a-fA-F]+$/.test(cleanSig) && cleanSig.length % 2 === 0 && cleanSig.length >= 128) {
-      signatureBuffer = hexToBuffer(cleanSig);
+      signatureBytes = hexToBuffer(cleanSig);
     } else {
-      signatureBuffer = base64ToBuffer(cleanSig);
+      signatureBytes = base64ToBuffer(cleanSig);
     }
 
-    // 3. Import public key from SPKI PEM or Hex
-    let spkiBytes: Uint8Array;
-    if (publicKeySpkiPemOrRaw.includes('-----BEGIN')) {
-      spkiBytes = pemToSpki(publicKeySpkiPemOrRaw);
-    } else if (/^[0-9a-fA-F]+$/.test(publicKeySpkiPemOrRaw)) {
-      spkiBytes = hexToBuffer(publicKeySpkiPemOrRaw);
-    } else {
-      spkiBytes = base64ToBuffer(publicKeySpkiPemOrRaw);
-    }
+    const importedPublicKey = await importPublicKeyForVerify(cryptoObj, publicKeySpkiPemOrRaw);
 
-    const importedPublicKey = await cryptoObj.subtle.importKey(
-      'spki',
-      spkiBytes,
-      {
-        name: 'ECDSA',
-        namedCurve: 'P-256'
-      },
-      true,
-      ['verify']
-    );
-
-    // 4. Perform real cryptographic ECDSA P-256 verification
     const contentBytes = new TextEncoder().encode(contentToVerify);
     const isValidSignature = await cryptoObj.subtle.verify(
       {
@@ -516,44 +677,45 @@ export async function verifySignature(
         hash: { name: 'SHA-256' }
       },
       importedPublicKey,
-      signatureBuffer,
+      signatureBytes as unknown as BufferSource,
       contentBytes
     );
 
     const timeElapsedMs = Math.round((performance.now() - startTime) * 100) / 100;
+    const valid = Boolean(isValidSignature && !hashMismatch);
+    const tampered = hashMismatch || !isValidSignature;
 
-    const result: EccVerificationResult = {
-      valid: isValidSignature,
-      tampered: tampered || !isValidSignature,
-      computedHash,
-      expectedHash,
-      keyMatch: true,
-      verifiedAt: new Date().toISOString(),
-      timeElapsedMs
-    };
-
-    if (isValidSignature && !tampered) {
+    if (valid) {
       await logSecurityEvent(
         'SIGNATURE_VERIFIED',
         'success',
-        `Signature cryptographique P-256 vérifiée avec succès (Validée en ${timeElapsedMs} ms)`
+        `Signature ECDSA P-256 authentifiée avec succès en ${timeElapsedMs} ms`
       );
     } else {
       await logSecurityEvent(
         'TAMPER_DETECTED',
         'danger',
-        `ALTÉRATION OU SIGNATURE INVALIDE DÉTECTÉE ! Le document a été modifié après signature.`
+        `ALTÉRATION OU SIGNATURE INVALIDE DÉTECTÉE ! Le contenu ne correspond plus à la signature émise.`
       );
     }
 
-    return result;
-  } catch (err: any) {
+    return {
+      valid,
+      tampered,
+      computedHash,
+      expectedHash,
+      keyMatch: valid,
+      verifiedAt: new Date().toISOString(),
+      timeElapsedMs
+    };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Signature non valide ou clé publique corrompue';
     const timeElapsedMs = Math.round((performance.now() - startTime) * 100) / 100;
     const currentHashObj = await computeSha256(contentToVerify);
     await logSecurityEvent(
       'TAMPER_DETECTED',
       'danger',
-      `Échec de vérification cryptographique : ${err.message || 'Signature corrompue'}`
+      `Échec de vérification cryptographique : ${message}`
     );
     return {
       valid: false,
@@ -561,7 +723,7 @@ export async function verifySignature(
       computedHash: currentHashObj.hex,
       expectedHash: originalHash || currentHashObj.hex,
       keyMatch: false,
-      error: err.message || 'Signature non valide ou clé publique corrompue',
+      error: message,
       verifiedAt: new Date().toISOString(),
       timeElapsedMs
     };
@@ -569,12 +731,12 @@ export async function verifySignature(
 }
 
 /**
- * Retrieve saved signed documents from IndexedDB
+ * Retrieve saved signed documents
  */
 export async function listSignedDocuments(): Promise<EccSignedDocument[]> {
   try {
     const db = await getIndexedDB();
-    return new Promise<EccSignedDocument[]>((resolve) => {
+    return await new Promise<EccSignedDocument[]>((resolve) => {
       const tx = db.transaction([IDB_STORE_DOCUMENTS], 'readonly');
       const store = tx.objectStore(IDB_STORE_DOCUMENTS);
       const req = store.getAll();
@@ -585,8 +747,10 @@ export async function listSignedDocuments(): Promise<EccSignedDocument[]> {
       };
       req.onerror = () => resolve([]);
     });
-  } catch (err) {
-    return [];
+  } catch {
+    return Array.from(inMemorySignedDocs.values()).sort(
+      (a, b) => new Date(b.signedAt).getTime() - new Date(a.signedAt).getTime()
+    );
   }
 }
 
@@ -594,6 +758,7 @@ export async function listSignedDocuments(): Promise<EccSignedDocument[]> {
  * Delete a signed document from local store
  */
 export async function deleteSignedDocument(id: string): Promise<void> {
+  inMemorySignedDocs.delete(id);
   try {
     const db = await getIndexedDB();
     await new Promise<void>((resolve, reject) => {
@@ -603,136 +768,236 @@ export async function deleteSignedDocument(id: string): Promise<void> {
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
     });
-  } catch (err) {
+  } catch {
     // continue
   }
 }
 
 /**
- * Run comprehensive self-tests on the ECC engine
- * Validates: Key Generation, Signing, Valid Verification, and Tamper Detection
+ * Run comprehensive real self-tests on the ECC engine:
+ * 1. Key Pair Generation (ECDSA P-256)
+ * 2. Private Key Non-Extractability Verification
+ * 3. Document Signing (ECDSA P-256 + SHA-256)
+ * 4. Authentic Signature Verification
+ * 5. Tamper Detection on Modified Content
+ * 6. Wrong Public Key Rejection
  */
 export async function runEccSelfTests(): Promise<{
   allPassed: boolean;
   results: { testName: string; passed: boolean; message: string; durationMs: number }[];
 }> {
   const tests: { testName: string; passed: boolean; message: string; durationMs: number }[] = [];
+  const tempKeyIds: string[] = [];
+  let tempDocId: string | null = null;
 
-  // Test 1: Key Generation
-  const t1Start = performance.now();
-  let testKey: EccKeyPairDescriptor | null = null;
   try {
-    testKey = await generateEccKeyPair('Self-Test Temporary Key', 'Automated cryptographic engine self-test');
-    const t1End = performance.now();
-    tests.push({
-      testName: '1. Génération de paire de clés ECDSA P-256',
-      passed: Boolean(testKey && testKey.publicKeySpkiPem.includes('BEGIN PUBLIC KEY')),
-      message: `Paire de clés P-256 générée. Empreinte : ${testKey.keyFingerprint.slice(0, 19)}...`,
-      durationMs: Math.round(t1End - t1Start)
-    });
-  } catch (err: any) {
-    tests.push({
-      testName: '1. Génération de paire de clés ECDSA P-256',
-      passed: false,
-      message: err.message,
-      durationMs: Math.round(performance.now() - t1Start)
-    });
-  }
+    const cryptoObj = assertSecureCryptoContext();
 
-  if (!testKey) {
-    return { allPassed: false, results: tests };
-  }
+    // Test 1: Key Generation + SPKI/JWK Export
+    const t1Start = performance.now();
+    let testKey: EccKeyPairDescriptor | null = null;
+    try {
+      testKey = await generateEccKeyPair(
+        'Self-Test Ephemeral Key A',
+        'Clé temporaire de validation cryptographique'
+      );
+      tempKeyIds.push(testKey.id);
+      const t1End = performance.now();
+      tests.push({
+        testName: '1. Génération de paire de clés ECDSA P-256',
+        passed: Boolean(
+          testKey &&
+            testKey.publicKeySpkiPem.includes('BEGIN PUBLIC KEY') &&
+            testKey.publicKeyJwk.crv === 'P-256'
+        ),
+        message: `Paire P-256 générée avec export SPKI PEM & JWK. Empreinte : ${testKey.keyFingerprint.slice(0, 19)}...`,
+        durationMs: Math.round(t1End - t1Start)
+      });
+    } catch (err: unknown) {
+      tests.push({
+        testName: '1. Génération de paire de clés ECDSA P-256',
+        passed: false,
+        message: err instanceof Error ? err.message : String(err),
+        durationMs: Math.round(performance.now() - t1Start)
+      });
+    }
 
-  // Test 2: Document Signing
-  const t2Start = performance.now();
-  const testDocPayload = JSON.stringify({
-    voucherCode: 'PROMO-ECC-2026',
-    duration: 120,
-    timestamp: '2026-11-09T03:15:00Z',
-    establishment: 'Le Café Central Paris'
-  }, null, 2);
+    if (!testKey) {
+      return { allPassed: false, results: tests };
+    }
 
-  let signedResult: EccSignedDocument | null = null;
-  try {
-    signedResult = await signDocument(testKey.id, 'Self-Test Pass Document', testDocPayload);
-    const t2End = performance.now();
-    tests.push({
-      testName: '2. Signature numérique ECDSA P-256 + SHA-256',
-      passed: Boolean(signedResult && signedResult.signatureBase64.length > 50),
-      message: `Document signé avec succès. Longueur de signature : ${signedResult.signatureBase64.length} caractères`,
-      durationMs: Math.round(t2End - t2Start)
-    });
-  } catch (err: any) {
-    tests.push({
-      testName: '2. Signature numérique ECDSA P-256 + SHA-256',
-      passed: false,
-      message: err.message,
-      durationMs: Math.round(performance.now() - t2Start)
-    });
-  }
+    // Test 2: Non-Extractable Private Key Enforcement
+    const t2Start = performance.now();
+    try {
+      const privKey = await retrievePrivateKey(testKey.id);
+      let exportBlocked = false;
+      try {
+        await cryptoObj.subtle.exportKey('pkcs8', privKey);
+      } catch {
+        exportBlocked = true;
+      }
+      const t2End = performance.now();
+      tests.push({
+        testName: '2. Isolation stricte de la clé privée (non-extractible)',
+        passed: privKey.extractable === false && exportBlocked,
+        message:
+          privKey.extractable === false && exportBlocked
+            ? 'exportKey(pkcs8) rejeté par Web Crypto : la clé privée ne peut jamais être extraite.'
+            : 'Échec : la clé privée est marquée extractible.',
+        durationMs: Math.round(t2End - t2Start)
+      });
+    } catch (err: unknown) {
+      tests.push({
+        testName: '2. Isolation stricte de la clé privée (non-extractible)',
+        passed: false,
+        message: err instanceof Error ? err.message : String(err),
+        durationMs: Math.round(performance.now() - t2Start)
+      });
+    }
 
-  if (!signedResult) {
-    return { allPassed: false, results: tests };
-  }
-
-  // Test 3: Signature Verification (Valid Document)
-  const t3Start = performance.now();
-  try {
-    const vResult = await verifySignature(
-      testDocPayload,
-      signedResult.signatureBase64,
-      testKey.publicKeySpkiPem,
-      signedResult.documentHash
+    // Test 3: Document Signing
+    const t3Start = performance.now();
+    const testDocPayload = JSON.stringify(
+      {
+        voucherCode: 'PROMO-ECC-2026',
+        duration: 120,
+        timestamp: '2026-11-09T03:15:00Z',
+        establishment: 'Le Café Central Paris'
+      },
+      null,
+      2
     );
-    const t3End = performance.now();
-    tests.push({
-      testName: '3. Vérification de signature authentique',
-      passed: vResult.valid === true && vResult.tampered === false,
-      message: vResult.valid ? 'Signature authentifiée cryptographiquement sans altération.' : 'Échec de vérification inattendue.',
-      durationMs: Math.round(t3End - t3Start)
-    });
-  } catch (err: any) {
-    tests.push({
-      testName: '3. Vérification de signature authentique',
-      passed: false,
-      message: err.message,
-      durationMs: Math.round(performance.now() - t3Start)
-    });
+
+    let signedResult: EccSignedDocument | null = null;
+    try {
+      signedResult = await signDocument(testKey.id, 'Self-Test Pass Document', testDocPayload);
+      tempDocId = signedResult.id;
+      const t3End = performance.now();
+      tests.push({
+        testName: '3. Signature numérique ECDSA P-256 + SHA-256',
+        passed: Boolean(signedResult && signedResult.signatureBase64.length > 50),
+        message: `Document signé en ${Math.round(t3End - t3Start)} ms (${signedResult.signatureBase64.length} car. Base64).`,
+        durationMs: Math.round(t3End - t3Start)
+      });
+    } catch (err: unknown) {
+      tests.push({
+        testName: '3. Signature numérique ECDSA P-256 + SHA-256',
+        passed: false,
+        message: err instanceof Error ? err.message : String(err),
+        durationMs: Math.round(performance.now() - t3Start)
+      });
+    }
+
+    if (!signedResult) {
+      return { allPassed: false, results: tests };
+    }
+
+    // Test 4: Signature Verification (Valid Document)
+    const t4Start = performance.now();
+    try {
+      const vResult = await verifySignature(
+        testDocPayload,
+        signedResult.signatureBase64,
+        testKey.publicKeySpkiPem,
+        signedResult.documentHash
+      );
+      const t4End = performance.now();
+      tests.push({
+        testName: '4. Vérification de signature authentique',
+        passed: vResult.valid === true && vResult.tampered === false,
+        message: vResult.valid
+          ? 'Signature authentifiée cryptographiquement sans altération.'
+          : 'Échec de vérification inattendu.',
+        durationMs: Math.round(t4End - t4Start)
+      });
+    } catch (err: unknown) {
+      tests.push({
+        testName: '4. Vérification de signature authentique',
+        passed: false,
+        message: err instanceof Error ? err.message : String(err),
+        durationMs: Math.round(performance.now() - t4Start)
+      });
+    }
+
+    // Test 5: Tamper Detection (Modified Document Content)
+    const t5Start = performance.now();
+    try {
+      const tamperedPayload = testDocPayload.replace('120', '9999');
+      const vTampered = await verifySignature(
+        tamperedPayload,
+        signedResult.signatureBase64,
+        testKey.publicKeySpkiPem,
+        signedResult.documentHash
+      );
+      const t5End = performance.now();
+      const correctlyRejected = vTampered.valid === false && vTampered.tampered === true;
+      tests.push({
+        testName: '5. Détection d\'altération de document modifié',
+        passed: correctlyRejected,
+        message: correctlyRejected
+          ? 'Altération détectée et rejetée avec précision.'
+          : 'Échec : le document falsifié n\'a pas été rejeté.',
+        durationMs: Math.round(t5End - t5Start)
+      });
+    } catch (err: unknown) {
+      tests.push({
+        testName: '5. Détection d\'altération de document modifié',
+        passed: false,
+        message: err instanceof Error ? err.message : String(err),
+        durationMs: Math.round(performance.now() - t5Start)
+      });
+    }
+
+    // Test 6: Wrong Public Key Rejection
+    const t6Start = performance.now();
+    try {
+      const otherKey = await generateEccKeyPair(
+        'Self-Test Ephemeral Key B',
+        'Clé secondaire pour test de non-correspondance'
+      );
+      tempKeyIds.push(otherKey.id);
+      const vWrongKey = await verifySignature(
+        testDocPayload,
+        signedResult.signatureBase64,
+        otherKey.publicKeySpkiPem,
+        signedResult.documentHash
+      );
+      const t6End = performance.now();
+      const rejectedWrongKey = vWrongKey.valid === false && vWrongKey.tampered === true;
+      tests.push({
+        testName: '6. Rejet avec clé publique non-correspondante',
+        passed: rejectedWrongKey,
+        message: rejectedWrongKey
+          ? 'Signature rejetée face à une autre clé publique P-256.'
+          : 'Échec : une mauvaise clé publique a validé la signature.',
+        durationMs: Math.round(t6End - t6Start)
+      });
+    } catch (err: unknown) {
+      tests.push({
+        testName: '6. Rejet avec clé publique non-correspondante',
+        passed: false,
+        message: err instanceof Error ? err.message : String(err),
+        durationMs: Math.round(performance.now() - t6Start)
+      });
+    }
+  } finally {
+    // Clean up temporary self-test artifacts so operator key vault stays uncluttered
+    for (const kId of tempKeyIds) {
+      await deleteKeyPairInternal(kId);
+    }
+    if (tempDocId) {
+      await deleteSignedDocument(tempDocId);
+    }
   }
 
-  // Test 4: Tamper Detection (Modified Document Content)
-  const t4Start = performance.now();
-  try {
-    const tamperedPayload = testDocPayload.replace('120', '9999'); // Tampering duration from 120 to 9999
-    const vTampered = await verifySignature(
-      tamperedPayload,
-      signedResult.signatureBase64,
-      testKey.publicKeySpkiPem,
-      signedResult.documentHash
-    );
-    const t4End = performance.now();
-    const correctlyRejected = vTampered.valid === false && vTampered.tampered === true;
-    tests.push({
-      testName: '4. Détection d\'altération de document modifié',
-      passed: correctlyRejected,
-      message: correctlyRejected 
-        ? 'Altération détectée avec succès ! La falsification du document a été rejetée.' 
-        : 'Échec : le document falsifié n\'a pas été rejeté.',
-      durationMs: Math.round(t4End - t4Start)
-    });
-  } catch (err: any) {
-    tests.push({
-      testName: '4. Détection d\'altération de document modifié',
-      passed: false,
-      message: err.message,
-      durationMs: Math.round(performance.now() - t4Start)
-    });
-  }
-
-  const allPassed = tests.every((t) => t.passed);
-  if (allPassed) {
-    await logSecurityEvent('SECURITY_TEST_PASSED', 'success', 'Tous les auto-tests cryptographiques ECC P-256 ont réussi avec succès.');
-  }
+  const allPassed = tests.length === 6 && tests.every((t) => t.passed);
+  await logSecurityEvent(
+    'SECURITY_TEST_PASSED',
+    allPassed ? 'success' : 'danger',
+    allPassed
+      ? 'Suite complète d\'auto-tests ECC P-256 validée (6/6 assertions cryptographiques réussies).'
+      : 'Échec d\'un ou plusieurs auto-tests cryptographiques ECC P-256.'
+  );
 
   return {
     allPassed,

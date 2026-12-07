@@ -22,6 +22,7 @@ try {
 async function startServer() {
   const app = express();
   const PORT = 3000;
+  app.set("trust proxy", 1);
 
   // Stripe Webhook handling
   app.post('/api/webhook/stripe', express.raw({ type: 'application/json' }), async (req, res) => {
@@ -1305,19 +1306,77 @@ async function startServer() {
     }
   });
 
+  // Production HTTPS enforcement & HSTS policy for ECC security endpoints
+  const eccAuditStats = {
+    verifiedCount: 0,
+    rejectedTamperCount: 0,
+    lastCheckedAt: null as string | null
+  };
+
+  const enforceEccHttpsInProduction = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const forwardedProto = (req.headers["x-forwarded-proto"] as string | undefined)
+      ?.split(",")[0]
+      ?.trim()
+      .toLowerCase();
+    const isHttps = req.secure || forwardedProto === "https";
+    const isLocalHost =
+      req.hostname === "localhost" ||
+      req.hostname === "127.0.0.1" ||
+      req.hostname === "::1";
+
+    if (isHttps) {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+
+    if (process.env.NODE_ENV === "production" && !isHttps && !isLocalHost) {
+      return res.status(426).json({
+        valid: false,
+        tampered: false,
+        error: "Connexion HTTPS obligatoire en production pour les opérations cryptographiques ECC."
+      });
+    }
+    next();
+  };
+
   // ECC Security Module API: Real cryptographic verification on server
-  app.post("/api/security/ecc/verify", async (req, res) => {
+  app.post("/api/security/ecc/verify", enforceEccHttpsInProduction, async (req, res) => {
     try {
       const { content, signatureBase64, publicKeyPem, expectedHash } = req.body || {};
-      if (!content || !signatureBase64 || !publicKeyPem) {
+      if (
+        typeof content !== "string" ||
+        !content.length ||
+        typeof signatureBase64 !== "string" ||
+        !signatureBase64.trim() ||
+        typeof publicKeyPem !== "string" ||
+        !publicKeyPem.trim()
+      ) {
         return res.status(400).json({
           valid: false,
-          error: "Paramètres manquants (content, signatureBase64, publicKeyPem sont obligatoires)."
+          tampered: false,
+          error: "Paramètres manquants ou invalides (content, signatureBase64, publicKeyPem sont obligatoires)."
+        });
+      }
+
+      if (expectedHash !== undefined && typeof expectedHash !== "string") {
+        return res.status(400).json({
+          valid: false,
+          tampered: false,
+          error: "Le paramètre expectedHash doit être une chaîne hexadécimale."
         });
       }
 
       const { verifySignatureOnServer } = await import("./src/services/serverEcc");
       const result = verifySignatureOnServer(content, signatureBase64, publicKeyPem, expectedHash);
+      eccAuditStats.lastCheckedAt = result.verifiedAt;
+      if (result.valid && !result.tampered) {
+        eccAuditStats.verifiedCount += 1;
+      } else {
+        eccAuditStats.rejectedTamperCount += 1;
+      }
       return res.json(result);
     } catch (err: any) {
       console.error("Server ECC Verification error:", err);
@@ -1330,20 +1389,33 @@ async function startServer() {
   });
 
   // ECC Security Module API: Status & Cryptographic Invariants
-  app.get("/api/security/ecc/status", (req, res) => {
-    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV !== 'production';
+  app.get("/api/security/ecc/status", enforceEccHttpsInProduction, (req, res) => {
+    const forwardedProto = (req.headers["x-forwarded-proto"] as string | undefined)
+      ?.split(",")[0]
+      ?.trim()
+      .toLowerCase();
+    const isHttps = req.secure || forwardedProto === "https";
+    const isLocalHost =
+      req.hostname === "localhost" ||
+      req.hostname === "127.0.0.1" ||
+      req.hostname === "::1";
+
     res.json({
       status: "operational",
       algorithm: "ECDSA",
-      curve: "NIST P-256 (secp256r1)",
+      curve: "NIST P-256 (secp256r1 / prime256v1)",
       hash: "SHA-256",
       keyLengthBits: 256,
       webCryptoCompliant: true,
       serverCryptoAvailable: true,
-      privateKeyIsolation: "Hardware/IndexedDB Non-Extractable & Protected",
+      privateKeyIsolation: "Non-Extractable Web Crypto Key & Isolated IndexedDB (Zero localStorage)",
       tlsRequired: true,
-      currentOriginSecure: isHttps,
-      verifiedStandard: "FIPS 186-4 & ANSI X9.62",
+      tlsEnforcedInProduction: process.env.NODE_ENV === "production",
+      currentOriginSecure: isHttps || isLocalHost,
+      protocol: isHttps ? "https" : req.protocol,
+      verifiedStandard: "FIPS 186-4 · RFC 5480 · ANSI X9.62",
+      nodeVersion: process.version,
+      stats: eccAuditStats,
       timestamp: new Date().toISOString()
     });
   });

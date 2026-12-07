@@ -11,7 +11,9 @@ import {
   EccSignedDocument,
   EccVerificationResult,
   EccSecurityAuditLog,
+  EccRuntimeStatus,
   generateEccKeyPair,
+  revokeEccKeyPair,
   signDocument,
   verifySignature,
   listKeyDescriptors,
@@ -19,8 +21,32 @@ import {
   getSecurityLogs,
   deleteSignedDocument,
   runEccSelfTests,
-  computeSha256
+  getEccRuntimeStatus,
+  logSecurityEvent
 } from '../services/eccCrypto';
+
+interface ServerEccStatus {
+  status: string;
+  algorithm: string;
+  curve: string;
+  hash: string;
+  keyLengthBits: number;
+  webCryptoCompliant: boolean;
+  serverCryptoAvailable: boolean;
+  privateKeyIsolation: string;
+  tlsRequired: boolean;
+  tlsEnforcedInProduction: boolean;
+  currentOriginSecure: boolean;
+  protocol?: string;
+  verifiedStandard: string;
+  nodeVersion?: string;
+  stats?: {
+    verifiedCount: number;
+    rejectedTamperCount: number;
+    lastCheckedAt: string | null;
+  };
+  timestamp: string;
+}
 
 export const EccSecurityDashboard: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<'overview' | 'keys' | 'sign' | 'verify' | 'documents' | 'logs' | 'tests'>('overview');
@@ -29,8 +55,12 @@ export const EccSecurityDashboard: React.FC = () => {
   const [keys, setKeys] = useState<EccKeyPairDescriptor[]>([]);
   const [signedDocs, setSignedDocs] = useState<EccSignedDocument[]>([]);
   const [auditLogs, setAuditLogs] = useState<EccSecurityAuditLog[]>([]);
+  const [serverStatus, setServerStatus] = useState<ServerEccStatus | null>(null);
+  const [runtimeStatus, setRuntimeStatus] = useState<EccRuntimeStatus>(() => getEccRuntimeStatus());
   const [isLoading, setIsLoading] = useState(true);
   const [isCopied, setIsCopied] = useState<string | null>(null);
+  const [pendingDeleteDocId, setPendingDeleteDocId] = useState<string | null>(null);
+  const [pendingRevokeKeyId, setPendingRevokeKeyId] = useState<string | null>(null);
 
   // Key generation form
   const [newKeyName, setNewKeyName] = useState('');
@@ -55,22 +85,30 @@ export const EccSecurityDashboard: React.FC = () => {
 
   // Self-test states
   const [isRunningTests, setIsRunningTests] = useState(false);
-  const [testReport, setTestReport] = useState<{ allPassed: boolean; results: any[] } | null>(null);
+  const [testReport, setTestReport] = useState<{ allPassed: boolean; results: { testName: string; passed: boolean; message: string; durationMs: number }[] } | null>(null);
 
   // Initial load
   const refreshAll = async () => {
     setIsLoading(true);
     try {
-      const [fetchedKeys, fetchedDocs, fetchedLogs] = await Promise.all([
+      setRuntimeStatus(getEccRuntimeStatus());
+      const [fetchedKeys, fetchedDocs, fetchedLogs, statusRes] = await Promise.all([
         listKeyDescriptors(),
         listSignedDocuments(),
-        getSecurityLogs(100)
+        getSecurityLogs(100),
+        fetch('/api/security/ecc/status')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
       ]);
       setKeys(fetchedKeys);
       setSignedDocs(fetchedDocs);
       setAuditLogs(fetchedLogs);
-      if (fetchedKeys.length > 0 && !selectedKeyId) {
-        setSelectedKeyId(fetchedKeys[0].id);
+      if (statusRes) {
+        setServerStatus(statusRes);
+      }
+      const activeKeys = fetchedKeys.filter((k) => k.status === 'active');
+      if (activeKeys.length > 0 && (!selectedKeyId || !activeKeys.some((k) => k.id === selectedKeyId))) {
+        setSelectedKeyId(activeKeys[0].id);
       }
     } catch (err: any) {
       toast.error('Erreur lors du chargement des clés de sécurité : ' + err.message);
@@ -90,7 +128,7 @@ export const EccSecurityDashboard: React.FC = () => {
     setTimeout(() => setIsCopied(null), 2000);
   };
 
-  const handleDownloadPem = (key: EccKeyPairDescriptor) => {
+  const handleDownloadPem = async (key: EccKeyPairDescriptor) => {
     const blob = new Blob([key.publicKeySpkiPem], { type: 'application/x-pem-file' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -100,7 +138,39 @@ export const EccSecurityDashboard: React.FC = () => {
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    toast.success('Clé publique PEM exportée.');
+    await logSecurityEvent('KEY_EXPORTED', 'success', `Clé publique SPKI PEM exportée : ${key.name}`, {
+      keyFingerprint: key.keyFingerprint
+    });
+    await refreshAll();
+    toast.success('Clé publique SPKI PEM exportée.');
+  };
+
+  const handleDownloadJwk = async (key: EccKeyPairDescriptor) => {
+    const blob = new Blob([JSON.stringify(key.publicKeyJwk, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${key.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}_public_key.jwk.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    await logSecurityEvent('KEY_EXPORTED', 'success', `Clé publique JWK exportée : ${key.name}`, {
+      keyFingerprint: key.keyFingerprint
+    });
+    await refreshAll();
+    toast.success('Clé publique JWK exportée.');
+  };
+
+  const handleRevokeKey = async (key: EccKeyPairDescriptor) => {
+    try {
+      await revokeEccKeyPair(key.id);
+      setPendingRevokeKeyId(null);
+      await refreshAll();
+      toast.warning(`Clé "${key.name}" révoquée. Elle reste utilisable pour vérifier les anciens documents.`);
+    } catch (err: any) {
+      toast.error(err.message || 'Impossible de révoquer la clé.');
+    }
   };
 
   // 1. Generate Key Pair
@@ -227,10 +297,18 @@ export const EccSecurityDashboard: React.FC = () => {
           tampered: data.tampered,
           computedHash: data.computedHash,
           expectedHash: verifyExpectedHash || data.computedHash,
-          keyMatch: true,
+          keyMatch: Boolean(data.valid && !data.tampered),
+          error: data.error,
           verifiedAt: data.verifiedAt,
-          timeElapsedMs: 12.4
+          timeElapsedMs: typeof data.timeElapsedMs === 'number' ? data.timeElapsedMs : 0
         });
+        await logSecurityEvent(
+          data.valid && !data.tampered ? 'SIGNATURE_VERIFIED' : 'TAMPER_DETECTED',
+          data.valid && !data.tampered ? 'success' : 'danger',
+          data.valid && !data.tampered
+            ? `Vérification serveur Node.js ECDSA P-256 réussie en ${data.timeElapsedMs ?? 0} ms`
+            : `Vérification serveur rejetée : ${data.error || 'Altération ou signature invalide détectée'}`
+        );
         if (data.valid && !data.tampered) {
           toast.success('Signature validée cryptographiquement par le serveur Node.js !');
         } else {
@@ -298,7 +376,7 @@ export const EccSecurityDashboard: React.FC = () => {
       const report = await runEccSelfTests();
       setTestReport(report);
       if (report.allPassed) {
-        toast.success('Auto-tests cryptographiques réussis à 100% (4/4 tests validés) !');
+        toast.success(`Auto-tests cryptographiques réussis (${report.results.length}/${report.results.length} assertions validées) !`);
       } else {
         toast.error('Certains auto-tests ont échoué.');
       }
@@ -317,7 +395,7 @@ export const EccSecurityDashboard: React.FC = () => {
         <div className="absolute top-0 right-0 w-96 h-96 bg-indigo-500/10 rounded-full blur-3xl pointer-events-none -mr-20 -mt-20"></div>
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div>
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/20 border border-indigo-500/40 text-indigo-300 text-xs font-semibold uppercase tracking-wider mb-3">
+            <div className="flex items-center gap-2 text-indigo-300 text-xs font-semibold uppercase tracking-wider mb-2">
               <Shield size={14} className="text-indigo-400" />
               <span>Module de Sécurité Cryptographique (ECC)</span>
             </div>
@@ -365,9 +443,9 @@ export const EccSecurityDashboard: React.FC = () => {
             </span>
           </div>
           <div>
-            <span className="text-slate-400 block text-[11px]">Protection Transport</span>
-            <span className="font-semibold text-slate-200 flex items-center gap-1">
-              <Shield size={12} className="text-indigo-400" /> HTTPS / TLS Requis
+            <span className="text-slate-400 block text-[11px]">Contexte & Transport</span>
+            <span className={`font-semibold flex items-center gap-1 ${runtimeStatus.isProductionHttpsCompliant ? 'text-emerald-300' : 'text-amber-300'}`}>
+              <Shield size={12} /> {runtimeStatus.isProductionHttpsCompliant ? 'HTTPS / Contexte Sécurisé' : 'HTTPS Requis'}
             </span>
           </div>
         </div>
@@ -434,13 +512,61 @@ export const EccSecurityDashboard: React.FC = () => {
             <div className="bg-white dark:bg-[#0a0a0a] rounded-2xl p-5 border border-slate-200 dark:border-white/10 shadow-sm">
               <div className="flex items-center justify-between text-slate-500 text-xs mb-2">
                 <span>État du Moteur ECC</span>
-                <CheckCircle2 size={16} className="text-emerald-500" />
+                {runtimeStatus.webCryptoAvailable && serverStatus?.serverCryptoAvailable !== false ? (
+                  <CheckCircle2 size={16} className="text-emerald-500" />
+                ) : (
+                  <AlertTriangle size={16} className="text-amber-500" />
+                )}
               </div>
-              <p className="text-base font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                Opérationnel (FIPS 186-4)
+              <p className={`text-base font-bold flex items-center gap-1.5 ${
+                runtimeStatus.webCryptoAvailable && runtimeStatus.isProductionHttpsCompliant
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-600 dark:text-amber-400'
+              }`}>
+                <span className={`w-2.5 h-2.5 rounded-full ${
+                  runtimeStatus.webCryptoAvailable && runtimeStatus.isProductionHttpsCompliant ? 'bg-emerald-500' : 'bg-amber-500'
+                }`} />
+                {serverStatus?.status === 'operational' ? 'Opérationnel (Client + Serveur)' : isLoading ? 'Vérification...' : 'Moteur Client Actif'}
               </p>
-              <p className="text-xs text-slate-500 mt-1">Web Crypto & Node.js Crypto actifs</p>
+              <p className="text-xs text-slate-500 mt-1">
+                {serverStatus
+                  ? `${serverStatus.verifiedStandard} · ${serverStatus.stats?.verifiedCount || 0} vérif. serveur`
+                  : 'Web Crypto API P-256 actif'}
+              </p>
+            </div>
+          </div>
+
+          {/* Live Telemetry & Compliance Matrix */}
+          <div className="bg-white dark:bg-[#0a0a0a] rounded-2xl p-5 border border-slate-200 dark:border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div className="flex items-start gap-3">
+              <Lock size={16} className="text-emerald-500 mt-0.5 shrink-0" />
+              <div>
+                <p className="font-semibold text-slate-900 dark:text-white">Zéro fuite localStorage</p>
+                <p className="text-slate-500 mt-0.5">
+                  Clés privées générées avec <code className="font-mono">extractable: false</code> en IndexedDB isolé.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-start gap-3">
+              <Shield size={16} className={runtimeStatus.isProductionHttpsCompliant ? 'text-emerald-500 mt-0.5 shrink-0' : 'text-amber-500 mt-0.5 shrink-0'} />
+              <div>
+                <p className="font-semibold text-slate-900 dark:text-white">Politique HTTPS / TLS</p>
+                <p className="text-slate-500 mt-0.5">
+                  Origine : <span className="font-mono">{runtimeStatus.protocol}//{runtimeStatus.hostname}</span>
+                  {serverStatus?.tlsEnforcedInProduction ? ' · TLS forcé en production' : ' · Mode Développement'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-start gap-3">
+              <Cpu size={16} className="text-indigo-500 mt-0.5 shrink-0" />
+              <div>
+                <p className="font-semibold text-slate-900 dark:text-white">Validation Croisée Serveur</p>
+                <p className="text-slate-500 mt-0.5">
+                  {serverStatus
+                    ? `Node.js ${serverStatus.nodeVersion || ''} crypto · ${serverStatus.stats?.rejectedTamperCount || 0} altération(s) bloquée(s)`
+                    : 'Connexion au service de vérification serveur...'}
+                </p>
+              </div>
             </div>
           </div>
 
@@ -604,45 +730,84 @@ export const EccSecurityDashboard: React.FC = () => {
               keys.map((key) => (
                 <div
                   key={key.id}
-                  className="bg-white dark:bg-[#0a0a0a] rounded-2xl p-5 border border-slate-200 dark:border-white/10 shadow-sm space-y-3"
+                  className={`bg-white dark:bg-[#0a0a0a] rounded-2xl p-5 border shadow-sm space-y-3 ${
+                    key.status === 'revoked'
+                      ? 'border-amber-500/30 opacity-85'
+                      : 'border-slate-200 dark:border-white/10'
+                  }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
-                      <div className="flex items-center gap-2">
-                        <h4 className="font-bold text-sm text-slate-900 dark:text-white">{key.name}</h4>
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-semibold uppercase">
-                          {key.namedCurve}
+                      <h4 className="font-bold text-sm text-slate-900 dark:text-white">{key.name}</h4>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-0.5">
+                        <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">{key.namedCurve}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className={key.status === 'revoked' ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-emerald-600 dark:text-emerald-400 font-semibold'}>
+                          {key.status === 'revoked' ? 'Révoquée' : 'Active'}
                         </span>
-                        <span className="text-[10px] text-slate-500">
-                          {key.signedCount || 0} document{(key.signedCount || 0) > 1 ? 's' : ''} signé{(key.signedCount || 0) > 1 ? 's' : ''}
-                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{key.nonExtractable ? 'Clé privée non-extractible' : 'Isolée IDB'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{key.signedCount || 0} signature{(key.signedCount || 0) > 1 ? 's' : ''}</span>
                       </div>
-                      <p className="text-xs text-slate-500 mt-0.5">{key.description || 'Paire de clés de signature'}</p>
+                      <p className="text-xs text-slate-500 mt-1">{key.description || 'Paire de clés de signature'}</p>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         onClick={() => handleDownloadPem(key)}
-                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/5 text-xs text-slate-700 dark:text-slate-300 flex items-center gap-1.5 transition-colors"
-                        title="Télécharger la clé publique au format PEM"
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/5 text-xs text-slate-700 dark:text-slate-300 flex items-center gap-1 transition-colors"
+                        title="Télécharger la clé publique au format SPKI PEM"
                       >
                         <Download size={13} /> PEM
                       </button>
                       <button
+                        onClick={() => handleDownloadJwk(key)}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/5 text-xs text-slate-700 dark:text-slate-300 flex items-center gap-1 transition-colors"
+                        title="Télécharger la clé publique au format JWK JSON"
+                      >
+                        <Download size={13} /> JWK
+                      </button>
+                      <button
                         onClick={() => handleCopy(key.publicKeySpkiPem, `Clé publique PEM (${key.name})`)}
-                        className="px-3 py-1.5 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-semibold text-indigo-600 dark:text-indigo-400 flex items-center gap-1.5 transition-colors"
+                        className="px-2.5 py-1.5 rounded-lg bg-indigo-500/10 hover:bg-indigo-500/20 text-xs font-semibold text-indigo-600 dark:text-indigo-400 flex items-center gap-1 transition-colors"
                       >
                         {isCopied?.includes(key.name) ? <Check size={13} /> : <Copy size={13} />}
                         Copier PEM
                       </button>
+                      {key.status === 'active' && (
+                        pendingRevokeKeyId === key.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              onClick={() => handleRevokeKey(key)}
+                              className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold transition-colors"
+                            >
+                              Confirmer
+                            </button>
+                            <button
+                              onClick={() => setPendingRevokeKeyId(null)}
+                              className="px-2 py-1.5 rounded-lg text-xs text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                            >
+                              Annuler
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => setPendingRevokeKeyId(key.id)}
+                            className="px-2.5 py-1.5 rounded-lg border border-amber-500/30 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 text-xs font-medium transition-colors"
+                          >
+                            Révoquer
+                          </button>
+                        )
+                      )}
                     </div>
                   </div>
 
                   {/* Fingerprint & Raw Key Details */}
                   <div className="p-3 bg-slate-50 dark:bg-white/5 rounded-xl border border-slate-200 dark:border-white/10 space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="text-slate-500">Empreinte SHA-256 (Fingerprint) :</span>
-                      <code className="font-mono text-[11px] font-semibold text-slate-900 dark:text-white">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500">Empreinte SHA-256 :</span>
+                      <code className="font-mono text-[11px] font-semibold text-slate-900 dark:text-white break-all text-right">
                         {key.keyFingerprint}
                       </code>
                     </div>
@@ -654,14 +819,29 @@ export const EccSecurityDashboard: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Public Key SPKI PEM preview */}
+                  {/* Public Key SPKI PEM & JWK preview */}
                   <details className="text-xs">
                     <summary className="cursor-pointer text-indigo-600 dark:text-indigo-400 hover:underline font-medium">
-                      Voir la clé publique standard PEM
+                      Afficher les formats publics SPKI PEM et JWK
                     </summary>
-                    <pre className="mt-2 p-3 bg-slate-900 text-slate-200 rounded-xl font-mono text-[11px] overflow-x-auto whitespace-pre">
-                      {key.publicKeySpkiPem}
-                    </pre>
+                    <div className="mt-2 space-y-2">
+                      <pre className="p-3 bg-slate-900 text-slate-200 rounded-xl font-mono text-[11px] overflow-x-auto whitespace-pre">
+                        {key.publicKeySpkiPem}
+                      </pre>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span>Format JSON Web Key (JWK public uniquement)</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(JSON.stringify(key.publicKeyJwk, null, 2), `JWK (${key.name})`)}
+                          className="text-indigo-500 hover:underline flex items-center gap-1"
+                        >
+                          <Copy size={11} /> Copier JWK
+                        </button>
+                      </div>
+                      <pre className="p-3 bg-slate-900 text-indigo-300 rounded-xl font-mono text-[11px] overflow-x-auto whitespace-pre">
+                        {JSON.stringify(key.publicKeyJwk, null, 2)}
+                      </pre>
+                    </div>
                   </details>
                 </div>
               ))
@@ -720,15 +900,15 @@ export const EccSecurityDashboard: React.FC = () => {
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Clé Asymétrique Émettrice *
                 </label>
-                {keys.length === 0 ? (
+                {keys.filter((k) => k.status === 'active').length === 0 ? (
                   <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between">
-                    <span>Aucune clé disponible.</span>
+                    <span>Aucune clé ECC active disponible.</span>
                     <button
                       type="button"
                       onClick={() => setActiveSubTab('keys')}
                       className="font-bold underline"
                     >
-                      Créer une clé d'abord
+                      Créer une clé active
                     </button>
                   </div>
                 ) : (
@@ -737,11 +917,13 @@ export const EccSecurityDashboard: React.FC = () => {
                     onChange={(e) => setSelectedKeyId(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-black/30 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   >
-                    {keys.map((k) => (
-                      <option key={k.id} value={k.id}>
-                        {k.name} ({k.keyFingerprint.slice(0, 14)}...)
-                      </option>
-                    ))}
+                    {keys
+                      .filter((k) => k.status === 'active')
+                      .map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.name} ({k.keyFingerprint.slice(0, 14)}...)
+                        </option>
+                      ))}
                   </select>
                 )}
               </div>
@@ -809,10 +991,12 @@ export const EccSecurityDashboard: React.FC = () => {
                     <h4 className="font-bold text-sm text-slate-900 dark:text-white">
                       {lastSignedDoc.documentTitle}
                     </h4>
-                    <p className="text-[11px] text-slate-500">Signé le {new Date(lastSignedDoc.signedAt).toLocaleString()}</p>
+                    <p className="text-[11px] text-slate-500">
+                      Signé le {new Date(lastSignedDoc.signedAt).toLocaleString()} · ECDSA P-256 + SHA-256
+                    </p>
                   </div>
-                  <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-semibold text-xs border border-emerald-500/20">
-                    Signé & Sécurisé
+                  <span className="text-emerald-600 dark:text-emerald-400 font-semibold text-xs flex items-center gap-1">
+                    <CheckCircle2 size={14} /> Authentique
                   </span>
                 </div>
 
@@ -953,7 +1137,7 @@ export const EccSecurityDashboard: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Clé Publique de l'Émetteur (Format SPKI PEM) *
+                  Clé Publique de l'Émetteur (SPKI PEM ou JWK) *
                 </label>
                 <textarea
                   rows={4}
@@ -1136,19 +1320,35 @@ export const EccSecurityDashboard: React.FC = () => {
                       <h4 className="font-bold text-sm text-slate-900 dark:text-white">{doc.documentTitle}</h4>
                       <p className="text-[11px] text-slate-500">Signé le {new Date(doc.signedAt).toLocaleString()}</p>
                     </div>
-                    <button
-                      onClick={async () => {
-                        if (confirm(`Supprimer l'archive de "${doc.documentTitle}" ?`)) {
-                          await deleteSignedDocument(doc.id);
-                          await refreshAll();
-                          toast.success('Document supprimé du registre.');
-                        }
-                      }}
-                      className="text-slate-400 hover:text-red-500 p-1 rounded-lg transition-colors"
-                      title="Supprimer ce document"
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                    {pendingDeleteDocId === doc.id ? (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={async () => {
+                            await deleteSignedDocument(doc.id);
+                            setPendingDeleteDocId(null);
+                            await refreshAll();
+                            toast.success('Document supprimé du registre.');
+                          }}
+                          className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold"
+                        >
+                          Supprimer
+                        </button>
+                        <button
+                          onClick={() => setPendingDeleteDocId(null)}
+                          className="px-2 py-1 rounded-lg text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                        >
+                          Annuler
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => setPendingDeleteDocId(doc.id)}
+                        className="text-slate-400 hover:text-red-500 p-1 rounded-lg transition-colors"
+                        title="Supprimer ce document"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
                   </div>
 
                   <div className="p-3 bg-slate-50 dark:bg-white/5 rounded-xl border border-slate-200 dark:border-white/10 text-xs space-y-1">
@@ -1295,7 +1495,7 @@ export const EccSecurityDashboard: React.FC = () => {
                       {testReport.allPassed ? 'Succès Complet : Tous les tests sont validés !' : 'Échec de la suite de tests'}
                     </h4>
                     <p className="text-xs opacity-80">
-                      4 tests d'intégrité exécutés sur l'API Web Crypto.
+                      {testReport.results.length} tests d'intégrité exécutés sur l'API Web Crypto.
                     </p>
                   </div>
                 </div>

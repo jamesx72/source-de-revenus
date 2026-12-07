@@ -1,20 +1,21 @@
 /**
  * Comprehensive Automated Tests for the ECC Security Module
  * Tests:
- * 1. ECDSA P-256 Key Pair Generation
- * 2. Export of Public Key to standard SubjectPublicKeyInfo (SPKI) PEM format
- * 3. Digital document signing with ECDSA P-256 and SHA-256
- * 4. Signature verification on authentic document
- * 5. Tamper detection on modified/corrupted document
- * 6. Server-side Node.js crypto cross-verification
- * 7. Negative test: rejection of invalid signatures or corrupted keys
+ * 1. Server-side Node.js crypto verification, tamper detection & invalid signature rejection
+ * 2. Web Crypto ECDSA P-256 key generation with non-extractable private key
+ * 3. Standard public key export (SPKI PEM & JWK) and re-import
+ * 4. Digital document signing via eccCrypto module (SHA-256 + ECDSA P-256)
+ * 5. Cross-verification between Web Crypto client signatures and Node.js server verification
+ * 6. Tamper detection on modified documents & wrong public key rejection
+ * 7. Key revocation prevents subsequent signing while preserving verification
+ * 8. Built-in 6-point ECC Self-Test suite
  */
 
 import {
   generateEccKeyPair,
+  revokeEccKeyPair,
   signDocument,
   verifySignature,
-  computeSha256,
   spkiToPem,
   pemToSpki,
   runEccSelfTests
@@ -42,7 +43,7 @@ async function runCliTests() {
   }
 
   try {
-    // 1. Test Node.js crypto server-side verification with sample key
+    // 1. Server-side Node.js crypto ECC P-256 checks
     console.log("1. Testing Server-side Node.js crypto ECC P-256:");
     const crypto = await import("crypto");
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", {
@@ -65,36 +66,52 @@ async function runCliTests() {
     const signatureBase64 = signature.toString("base64");
 
     const serverVerifyResult = verifySignatureOnServer(testContent, signatureBase64, publicKey);
-    assert(serverVerifyResult.valid === true && serverVerifyResult.tampered === false, "Server verifies authentic ECDSA P-256 signature");
+    assert(
+      serverVerifyResult.valid === true && serverVerifyResult.tampered === false,
+      "Server verifies authentic ECDSA P-256 signature"
+    );
 
-    // Test tamper detection on server
-    const tamperedContent = testContent.replace("Pass 24 Heures", "Pass 999 Jours Hack"); // fraudulent modification
+    const tamperedContent = testContent.replace("Pass 24 Heures", "Pass 999 Jours Hack");
     const serverTamperResult = verifySignatureOnServer(tamperedContent, signatureBase64, publicKey);
-    assert(serverTamperResult.valid === false && serverTamperResult.tampered === true, "Server detects tampered content after signing and rejects it");
+    assert(
+      serverTamperResult.valid === false && serverTamperResult.tampered === true,
+      "Server detects tampered content after signing and rejects it"
+    );
 
-    // Test corrupted signature
-    const corruptSig = Buffer.from("CorruptedSignatureBytesThatAreInvalidBase64...").toString("base64");
+    const corruptSig = Buffer.from("CorruptedSignatureBytesThatAreInvalidBase64").toString("base64");
     const serverCorruptResult = verifySignatureOnServer(testContent, corruptSig, publicKey);
     assert(serverCorruptResult.valid === false, "Server rejects corrupted signature bytes");
 
-    console.log("\n2. Testing Web Crypto API in Node 22 environment (globalThis.crypto):");
+    // 2. Direct Web Crypto API checks (non-extractable private key)
+    console.log("\n2. Testing W3C Web Crypto API (ECDSA P-256, non-extractable private key):");
     const webCrypto = globalThis.crypto;
     assert(Boolean(webCrypto && webCrypto.subtle), "Web Crypto API available in runtime environment");
 
-    // Generate Key Pair via Web Crypto
     const keyPair = await webCrypto.subtle.generateKey(
       { name: "ECDSA", namedCurve: "P-256" },
-      true,
+      false, // non-extractable private key!
       ["sign", "verify"]
     );
-    assert(Boolean(keyPair.publicKey && keyPair.privateKey), "Web Crypto generates P-256 keypair successfully");
+    assert(
+      Boolean(keyPair.publicKey && keyPair.privateKey && keyPair.privateKey.extractable === false),
+      "Web Crypto generates P-256 keypair with non-extractable private key"
+    );
 
-    // Export SPKI
+    let privateExportBlocked = false;
+    try {
+      await webCrypto.subtle.exportKey("pkcs8", keyPair.privateKey);
+    } catch {
+      privateExportBlocked = true;
+    }
+    assert(privateExportBlocked, "Private key export (PKCS8) is strictly blocked by Web Crypto");
+
     const spkiBuffer = await webCrypto.subtle.exportKey("spki", keyPair.publicKey);
     const pem = spkiToPem(spkiBuffer);
-    assert(pem.startsWith("-----BEGIN PUBLIC KEY-----") && pem.includes("-----END PUBLIC KEY-----"), "Exported Public Key conforms to standard SPKI PEM format");
+    assert(
+      pem.startsWith("-----BEGIN PUBLIC KEY-----") && pem.includes("-----END PUBLIC KEY-----"),
+      "Exported Public Key conforms to standard SPKI PEM format"
+    );
 
-    // Import back from PEM
     const importedKey = await webCrypto.subtle.importKey(
       "spki",
       pemToSpki(pem),
@@ -104,29 +121,105 @@ async function runCliTests() {
     );
     assert(Boolean(importedKey), "SPKI PEM successfully re-imported into Web Crypto CryptoKey");
 
-    // Sign payload
     const payloadBytes = new TextEncoder().encode(testContent);
     const clientSig = await webCrypto.subtle.sign(
       { name: "ECDSA", hash: { name: "SHA-256" } },
       keyPair.privateKey,
       payloadBytes
     );
-    assert(clientSig.byteLength === 64, "P-256 signature is exactly 64 bytes in IEEE P1363 (r || s)", `Length: ${clientSig.byteLength} bytes`);
+    assert(
+      clientSig.byteLength === 64,
+      "P-256 signature is exactly 64 bytes in IEEE P1363 (r || s)",
+      `Length: ${clientSig.byteLength} bytes`
+    );
 
-    // Cross-verify with Server
     const clientSigBase64 = Buffer.from(clientSig).toString("base64");
     const crossVerify = verifySignatureOnServer(testContent, clientSigBase64, pem);
-    assert(crossVerify.valid === true, "Server cross-verifies Web Crypto generated ECDSA P-256 signature seamlessly");
+    assert(crossVerify.valid === true, "Server cross-verifies Web Crypto signature via SPKI PEM");
 
-    // Verify Tamper Detection on client
-    const tamperedPayloadBytes = new TextEncoder().encode(tamperedContent);
+    const jwkPublic = await webCrypto.subtle.exportKey("jwk", keyPair.publicKey);
+    const crossVerifyJwk = verifySignatureOnServer(testContent, clientSigBase64, JSON.stringify(jwkPublic));
+    assert(crossVerifyJwk.valid === true, "Server cross-verifies Web Crypto signature via JWK");
+
     const clientTamperCheck = await webCrypto.subtle.verify(
       { name: "ECDSA", hash: { name: "SHA-256" } },
       importedKey,
       clientSig,
-      tamperedPayloadBytes
+      new TextEncoder().encode(tamperedContent)
     );
     assert(clientTamperCheck === false, "Web Crypto rejects tampered payload with 100% precision");
+
+    // 3. End-to-end eccCrypto service module checks
+    console.log("\n3. Testing eccCrypto service workflows:");
+    const serviceKey = await generateEccKeyPair("Service Integration Key", "Unit test signing key");
+    assert(
+      serviceKey.nonExtractable === true && serviceKey.status === "active",
+      "eccCrypto.generateEccKeyPair creates active non-extractable key descriptor"
+    );
+
+    const signedDoc = await signDocument(serviceKey.id, "Test Contract", testContent);
+    const validCheck = await verifySignature(
+      testContent,
+      signedDoc.signatureBase64,
+      serviceKey.publicKeySpkiPem,
+      signedDoc.documentHash
+    );
+    assert(
+      validCheck.valid === true && validCheck.tampered === false,
+      "eccCrypto.verifySignature confirms unmodified signed document"
+    );
+
+    const tamperedCheck = await verifySignature(
+      tamperedContent,
+      signedDoc.signatureBase64,
+      serviceKey.publicKeySpkiPem,
+      signedDoc.documentHash
+    );
+    assert(
+      tamperedCheck.valid === false && tamperedCheck.tampered === true,
+      "eccCrypto.verifySignature detects post-signing modification"
+    );
+
+    const wrongKey = await generateEccKeyPair("Wrong Verification Key", "Different keypair");
+    const wrongKeyCheck = await verifySignature(
+      testContent,
+      signedDoc.signatureBase64,
+      wrongKey.publicKeySpkiPem,
+      signedDoc.documentHash
+    );
+    assert(
+      wrongKeyCheck.valid === false && wrongKeyCheck.tampered === true,
+      "eccCrypto.verifySignature rejects signature verified against a different public key"
+    );
+
+    // Key revocation enforcement
+    await revokeEccKeyPair(serviceKey.id);
+    let revokedBlocked = false;
+    try {
+      await signDocument(serviceKey.id, "After Revoke", "should fail");
+    } catch {
+      revokedBlocked = true;
+    }
+    assert(revokedBlocked, "Revoked key cannot sign new documents");
+
+    const verifyAfterRevoke = verifySignatureOnServer(
+      testContent,
+      signedDoc.signatureBase64,
+      serviceKey.publicKeySpkiPem,
+      signedDoc.documentHash
+    );
+    assert(
+      verifyAfterRevoke.valid === true,
+      "Historical signatures remain verifiable using public key after revocation"
+    );
+
+    // 4. Built-in Self-Test Suite
+    console.log("\n4. Executing runEccSelfTests():");
+    const selfTests = await runEccSelfTests();
+    assert(
+      selfTests.allPassed === true && selfTests.results.length === 6,
+      `runEccSelfTests passed (${selfTests.results.filter((r) => r.passed).length}/${selfTests.results.length} assertions)`
+    );
 
     console.log("\n=================================================");
     console.log(`TOTAL TESTS: ${passed + failed} | PASSED: ${passed} | FAILED: ${failed}`);
@@ -135,7 +228,7 @@ async function runCliTests() {
     if (failed > 0) {
       process.exit(1);
     }
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error("Test execution fatal error:", err);
     process.exit(1);
   }
