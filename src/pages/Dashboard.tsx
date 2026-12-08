@@ -9,6 +9,10 @@ import { SortableWidget } from '../components/SortableWidget';
 import { LocationsMapView } from '../components/LocationsMap';
 import { DashboardAnalytics } from '../components/DashboardAnalytics';
 import { DashboardWidget } from '../components/DashboardWidget';
+import { TransactionsTable } from '../components/TransactionsTable';
+import { DateRangePickerBar } from '../components/DateRangePickerBar';
+import { DateRangeSelection } from '../components/ui/calendar';
+import { filterTransactionsByDateRange, getTransactionGatewayLabel, isSettledTransaction, WifiTransactionRecord } from '../utils/revenueAggregation';
 import { RealtimeDeviceMonitor } from '../components/RealtimeDeviceMonitor';
 import { ReceiptModal } from '../components/ReceiptModal';
 import { downloadReceiptPdf } from '../utils/generateReceiptPdf';
@@ -96,7 +100,7 @@ export default function Dashboard() {
     })
   );
 
-  const [widgetOrder, setWidgetOrder] = useState(['revenue', 'plansAndHealth', 'visitors', 'activity', 'activeDevices']);
+  const [widgetOrder, setWidgetOrder] = useState(['revenue', 'plansAndHealth', 'recentTransactions', 'visitors', 'activity', 'activeDevices']);
 
   function handleWidgetDragEnd(event: DragEndEvent) {
     const { active, over } = event;
@@ -124,6 +128,7 @@ export default function Dashboard() {
   const [locations, setLocations] = useState<any[]>([]);
   const [connections, setConnections] = useState<any[]>([]);
   const [transactions, setTransactions] = useState<any[]>([]);
+  const [revenueDateRange, setRevenueDateRange] = useState<DateRangeSelection>({ from: null, to: null });
   const [selectedTransactionForReceipt, setSelectedTransactionForReceipt] = useState<WifiReceipt | null>(null);
   const [showDashboardReceiptModal, setShowDashboardReceiptModal] = useState(false);
   const [vouchers, setVouchers] = useState<any[]>([]);
@@ -573,8 +578,8 @@ export default function Dashboard() {
       }
       setIsLoadingLocations(true);
       try {
-        const { collection, doc, getDoc, getDocs, query, where, onSnapshot } = await import('firebase/firestore');
-        const { db } = await import('../firebase');
+        const { collection, doc, getDoc, getDocs, query, where, limit, onSnapshot } = await import('firebase/firestore');
+        const { db, handleFirestoreError, OperationType } = await import('../firebase');
 
         // Hydrate saved payment gateways config from Firestore if available
         try {
@@ -628,7 +633,8 @@ export default function Dashboard() {
 
         const transactionsQuery = query(
           collection(db, 'transactions'),
-          where('userId', '==', user.uid)
+          where('userId', '==', user.uid),
+          limit(300)
         );
         unsubscribeTransactions = onSnapshot(transactionsQuery, (snapshot) => {
            const txData = snapshot.docs
@@ -636,7 +642,11 @@ export default function Dashboard() {
              .sort((a, b) => getTimeMs(b.createdAt) - getTimeMs(a.createdAt));
            setTransactions(txData);
         }, (error) => {
-           console.error("Error fetching transactions in real-time:", error);
+           try {
+             handleFirestoreError(error, OperationType.LIST, 'transactions');
+           } catch (err) {
+             console.error("Transactions listener failed:", err);
+           }
         });
 
         const vouchersQuery = query(
@@ -1375,6 +1385,12 @@ export default function Dashboard() {
     ? transactions
     : transactions.filter(t => t.locationId === globalLocationId);
 
+  const dateFilteredTransactions = filterTransactionsByDateRange(filteredTransactions, {
+    startDate: revenueDateRange.from,
+    endDate: revenueDateRange.to,
+  });
+  const settledDateFilteredTransactions = dateFilteredTransactions.filter(t => isSettledTransaction(t));
+
   const { dynamicRevenueDaily, dynamicRevenueWeekly, dynamicRevenueMonthly } = React.useMemo(() => {
     const dailyMap: Record<string, { sales: number, ads: number }> = {};
     const weeklyMap: Record<string, { sales: number, ads: number }> = {};
@@ -1531,14 +1547,54 @@ export default function Dashboard() {
     ? Math.round(filteredConnections.reduce((acc, curr) => acc + (curr.duration || 0), 0) / filteredConnections.length) 
     : 0;
 
-  const actualRevenue = filteredTransactions.filter(t => t.status === 'paid').reduce((acc, tx) => acc + (tx.amount || 0), 0).toFixed(2);
+  const settledTransactions = filteredTransactions.filter(t => isSettledTransaction(t));
+  const actualRevenue = settledTransactions.reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0).toFixed(2);
+
+  const buildReceiptFromTransaction = (tx: WifiTransactionRecord): WifiReceipt => {
+    const loc = locations.find(l => l.id === tx.locationId);
+    const gatewayLabel = getTransactionGatewayLabel(tx);
+    const isPaid = isSettledTransaction(tx);
+    const amountNum = Number(tx.amount || 0);
+    const durationVal = typeof tx.duration === 'number' ? tx.duration : (typeof tx.durationMinutes === 'number' ? tx.durationMinutes : (amountNum >= 5 ? 1440 : 120));
+    return {
+      id: tx.id ? (tx.id.startsWith('REC-') ? tx.id : `REC-${tx.id.substring(0, 8).toUpperCase()}`) : `REC-${Date.now().toString().slice(-6)}`,
+      transactionId: tx.id || tx.sessionId,
+      locationName: loc?.name || tx.locationName || 'Mon Établissement',
+      locationAddress: loc?.address || 'Connexion Wi-Fi Établissement',
+      wifiSsid: loc?.wifiSsid || 'WiFi-Guest',
+      planName: tx.planName || tx.passName || (amountNum >= 5 ? 'Pass 24 Heures' : 'Pass 2 Heures'),
+      durationMinutes: durationVal,
+      amount: amountNum,
+      currency: tx.currency || 'EUR',
+      voucherCode: tx.voucherCode || `WIFI-${(tx.id || '000000').substring(0, 6).toUpperCase()}`,
+      customerEmail: typeof tx.customerEmail === 'string' ? tx.customerEmail : undefined,
+      customerName: typeof tx.customerName === 'string' ? tx.customerName : undefined,
+      paymentMethod: gatewayLabel,
+      status: isPaid ? 'paid' : 'pending',
+      createdAt: (tx.createdAt as string | number | Date) || new Date().toISOString(),
+    };
+  };
+
+  const handlePreviewTransactionReceipt = (tx: WifiTransactionRecord) => {
+    setSelectedTransactionForReceipt(buildReceiptFromTransaction(tx));
+    setShowDashboardReceiptModal(true);
+  };
+
+  const handleDownloadTransactionReceipt = (tx: WifiTransactionRecord) => {
+    try {
+      downloadReceiptPdf(buildReceiptFromTransaction(tx));
+      toast.success('Reçu PDF officiel téléchargé avec succès !');
+    } catch {
+      toast.error('Erreur lors de la génération du reçu PDF');
+    }
+  };
 
   const dashboardStats = [
     { label: 'Revenu Total', value: `${actualRevenue} €`, trend: 'Basé sur les transactions', trendColor: 'text-indigo-400' },
     { label: 'Visiteurs Uniques', value: uniqueDevices.toString(), trend: 'Basé sur les appareils', trendColor: 'text-slate-500' },
     { label: 'Utilisateurs Connectés', value: activeSessions.toString(), trend: 'En temps réel', trendColor: 'text-green-400' },
     { label: 'Temps Moyen (Session)', value: `${avgSessionTime} min`,  trend: 'Calculé sur toutes les données', trendColor: 'text-slate-500' },
-    { label: 'Transactions Sécurisées', value: filteredTransactions.filter(t => t.status === 'paid').length.toString(), trend: 'Paiements réussis', trendColor: 'text-emerald-500' },
+    { label: 'Transactions Sécurisées', value: settledTransactions.length.toString(), trend: 'Stripe · PayPal · Crypto', trendColor: 'text-emerald-500' },
   ];
 
 
@@ -1767,6 +1823,13 @@ export default function Dashboard() {
               ))}
             </div>
 
+            <DateRangePickerBar
+              value={revenueDateRange}
+              onChange={setRevenueDateRange}
+              totalCount={filteredTransactions.length}
+              filteredCount={dateFilteredTransactions.length}
+            />
+
             <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleWidgetDragEnd}>
               <SortableContext items={widgetOrder} strategy={rectSortingStrategy}>
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-8 pb-4">
@@ -1774,11 +1837,14 @@ export default function Dashboard() {
                     if (widgetId === 'revenue') return (
                       <SortableWidget key="revenue" id="revenue" className="lg:col-span-2">
                         <DashboardWidget 
-                          transactions={filteredTransactions}
-                          title="Revenus des Forfaits & Tokens Wi-Fi"
-                          subtitle="Visualisation quotidienne et mensuelle générée par les accès Wi-Fi"
+                          transactions={dateFilteredTransactions}
+                          startDate={revenueDateRange.from}
+                          endDate={revenueDateRange.to}
+                          title="Revenus Wi-Fi par Passerelle"
+                          subtitle="Ventilation quotidienne & mensuelle Stripe, PayPal et Crypto"
+                          defaultChartType="bar"
                           isDraggable={true}
-                          onViewAll={() => setActiveTab('analytics')}
+                          onViewAll={() => setActiveTab('transactions')}
                         />
                       </SortableWidget>
                     );
@@ -1857,6 +1923,21 @@ export default function Dashboard() {
                             </div>
                           </div>
                         </div>
+                      </SortableWidget>
+                    );
+
+                    if (widgetId === 'recentTransactions') return (
+                      <SortableWidget key="recentTransactions" id="recentTransactions" className="lg:col-span-3">
+                        <TransactionsTable
+                          transactions={dateFilteredTransactions}
+                          locations={locations}
+                          title="Paiements Récents"
+                          description="Transactions Wi-Fi récentes par Date, Plateforme (Stripe / PayPal / Crypto), Montant et Statut"
+                          pageSize={6}
+                          onViewReceipt={handlePreviewTransactionReceipt}
+                          onDownloadReceipt={handleDownloadTransactionReceipt}
+                          onViewAll={() => setActiveTab('transactions')}
+                        />
                       </SortableWidget>
                     );
 
@@ -3772,125 +3853,59 @@ export default function Dashboard() {
                       <DollarSign size={24} />
                     </div>
                     <h3 className="text-sm font-semibold text-slate-500 dark:text-slate-400 mb-1">Revenu Total</h3>
-                    <div className="text-3xl font-bold text-slate-900 dark:text-white">€{filteredTransactions.reduce((acc, tx) => acc + (tx.amount || 0), 0).toFixed(2)}</div>
-                    <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-2 flex items-center gap-1"><ArrowUpRight size={14} /> +12.5% vs mois dernier</p>
+                    <div className="text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                      €{settledDateFilteredTransactions.reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0).toFixed(2)}
+                    </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+                      Stripe · PayPal · Crypto Solana
+                    </p>
                   </div>
                   <div className="bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-2xl p-6 shadow-sm">
                     <div className="w-12 h-12 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 rounded-xl flex items-center justify-center mb-4">
                       <CreditCard size={24} />
                     </div>
                     <h3 className="text-sm font-semibold text-slate-500 dark:text-slate-400 mb-1">Transactions Réussies</h3>
-                    <div className="text-3xl font-bold text-slate-900 dark:text-white">{filteredTransactions.filter(t => t.status === 'paid').length}</div>
+                    <div className="text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">{settledDateFilteredTransactions.length}</div>
                   </div>
                   <div className="bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-2xl p-6 shadow-sm">
                     <div className="w-12 h-12 bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-xl flex items-center justify-center mb-4">
                       <Activity size={24} />
                     </div>
                     <h3 className="text-sm font-semibold text-slate-500 dark:text-slate-400 mb-1">Panier Moyen</h3>
-                    <div className="text-3xl font-bold text-slate-900 dark:text-white">€{filteredTransactions.length > 0 ? (filteredTransactions.reduce((acc, tx) => acc + (tx.amount || 0), 0) / filteredTransactions.length).toFixed(2) : '0.00'}</div>
+                    <div className="text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                      €{settledDateFilteredTransactions.length > 0 ? (settledDateFilteredTransactions.reduce((acc, tx) => acc + (Number(tx.amount) || 0), 0) / settledDateFilteredTransactions.length).toFixed(2) : '0.00'}
+                    </div>
                   </div>
                 </div>
 
-                {/* Transactions Table */}
-                <div className="bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 rounded-2xl overflow-hidden shadow-sm">
-                  <div className="p-6 border-b border-slate-200 dark:border-white/10">
-                    <h3 className="font-semibold text-lg text-slate-900 dark:text-white">Historique des transactions</h3>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left">
-                      <thead>
-                        <tr className="bg-slate-50 dark:bg-white/5 border-b border-slate-200 dark:border-white/10">
-                          <th className="px-6 py-4 text-xs font-semibold text-slate-500 dark:text-slate-400 tracking-wider">Date & Heure</th>
-                          <th className="px-6 py-4 text-xs font-semibold text-slate-500 dark:text-slate-400 tracking-wider">Identifiant</th>
-                          <th className="px-6 py-4 text-xs font-semibold text-slate-500 dark:text-slate-400 tracking-wider">Établissement</th>
-                          <th className="px-6 py-4 text-xs font-semibold text-slate-500 dark:text-slate-400 tracking-wider">Montant</th>
-                          <th className="px-6 py-4 text-xs font-semibold text-slate-500 dark:text-slate-400 tracking-wider">Statut</th>
-                          <th className="px-6 py-4 text-xs font-semibold text-slate-500 dark:text-slate-400 tracking-wider text-right">Reçu PDF</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 dark:divide-white/10">
-                        {filteredTransactions.map((tx, idx) => {
-                          const loc = locations.find(l => l.id === tx.locationId);
-                          const receiptObj: WifiReceipt = {
-                            id: tx.id ? (tx.id.startsWith('REC-') ? tx.id : `REC-${tx.id.substring(0, 8).toUpperCase()}`) : `REC-${idx + 1000}`,
-                            transactionId: tx.id || tx.sessionId,
-                            locationName: loc?.name || 'Mon Établissement',
-                            locationAddress: loc?.address || 'Connexion Wi-Fi Établissement',
-                            wifiSsid: loc?.wifiSsid || 'WiFi-Guest',
-                            planName: tx.planName || (tx.amount >= 5 ? 'Pass 24 Heures' : 'Pass 2 Heures'),
-                            durationMinutes: tx.duration || (tx.amount >= 5 ? 1440 : 120),
-                            amount: Number(tx.amount || 0),
-                            currency: tx.currency || 'EUR',
-                            voucherCode: tx.voucherCode || `WIFI-${(tx.id || Math.random().toString(36)).substring(0, 6).toUpperCase()}`,
-                            customerEmail: tx.customerEmail || tx.email,
-                            customerName: tx.customerName,
-                            paymentMethod: 'Carte Bancaire / Stripe',
-                            status: tx.status === 'paid' ? 'paid' : 'pending',
-                            createdAt: tx.createdAt || new Date().toISOString(),
-                          };
+                {/* Date Range Filter Controls above Revenue Chart */}
+                <DateRangePickerBar
+                  value={revenueDateRange}
+                  onChange={setRevenueDateRange}
+                  totalCount={filteredTransactions.length}
+                  filteredCount={dateFilteredTransactions.length}
+                />
 
-                          return (
-                            <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-white/5 transition-colors">
-                              <td className="px-6 py-4">
-                                <span className="text-sm font-medium text-slate-900 dark:text-white">{new Date(tx.createdAt).toLocaleString('fr-FR')}</span>
-                              </td>
-                              <td className="px-6 py-4">
-                                <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{tx.sessionId?.substring(0, 16) || tx.id}...</span>
-                              </td>
-                              <td className="px-6 py-4 text-sm text-slate-600 dark:text-slate-300">
-                                {loc?.name || 'Inconnu'}
-                              </td>
-                              <td className="px-6 py-4 font-semibold text-slate-900 dark:text-white">
-                                €{Number(tx.amount || 0).toFixed(2)}
-                              </td>
-                              <td className="px-6 py-4">
-                                <span className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${tx.status === 'paid' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'}`}>
-                                  {tx.status === 'paid' ? 'Réussi' : tx.status}
-                                </span>
-                              </td>
-                              <td className="px-6 py-4 text-right">
-                                <div className="flex items-center justify-end gap-2">
-                                  <button
-                                    onClick={() => {
-                                      setSelectedTransactionForReceipt(receiptObj);
-                                      setShowDashboardReceiptModal(true);
-                                    }}
-                                    className="px-2.5 py-1.5 bg-slate-100 hover:bg-indigo-50 dark:bg-white/5 dark:hover:bg-indigo-500/20 text-slate-700 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 border border-slate-200 dark:border-white/10 shadow-sm"
-                                    title="Aperçu & Impression du reçu"
-                                  >
-                                    <FileText size={14} className="text-indigo-500" />
-                                    <span className="hidden sm:inline">Reçu</span>
-                                  </button>
-                                  <button
-                                    onClick={() => {
-                                      try {
-                                        downloadReceiptPdf(receiptObj);
-                                        toast.success('Reçu PDF officiel téléchargé avec succès !');
-                                      } catch (err) {
-                                        toast.error('Erreur lors de la génération du reçu PDF');
-                                      }
-                                    }}
-                                    className="p-1.5 text-slate-400 hover:text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-500/20 rounded-lg transition-colors border border-transparent hover:border-slate-200 dark:border-white/10"
-                                    title="Télécharger le fichier PDF"
-                                  >
-                                    <Download size={15} />
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                        {filteredTransactions.length === 0 && (
-                          <tr>
-                            <td colSpan={6} className="px-6 py-8 text-center text-slate-500 dark:text-slate-400 text-sm">
-                              Aucune transaction pour le moment.
-                            </td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                {/* Multi-Gateway Revenue Recharts Widget */}
+                <DashboardWidget
+                  transactions={dateFilteredTransactions}
+                  startDate={revenueDateRange.from}
+                  endDate={revenueDateRange.to}
+                  title="Revenus Wi-Fi par Passerelle"
+                  subtitle="Comparatif quotidien et mensuel Stripe, PayPal & Crypto (Solana)"
+                  defaultChartType="bar"
+                />
+
+                {/* Detailed shadcn/ui Transactions Table */}
+                <TransactionsTable
+                  transactions={dateFilteredTransactions}
+                  locations={locations}
+                  title="Historique Détaillé des Paiements"
+                  description="Liste complète des transactions récentes (Stripe, PayPal & Crypto Solana)"
+                  pageSize={12}
+                  onViewReceipt={handlePreviewTransactionReceipt}
+                  onDownloadReceipt={handleDownloadTransactionReceipt}
+                />
               </div>
             )}
 
